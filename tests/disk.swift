@@ -56,6 +56,13 @@ func testDisk() {
             check(!scanner.busy && scanner.report == nil && scanner.message != nil && scanner.canGoBack,
                   "cancelled scan cannot display the previous or late-arriving total")
         }
+        let log = root.appendingPathComponent("rotation.log")
+        try Data(repeating: 65, count: 6 << 20).write(to: log)
+        for line in ["first", "second"] { Monitor.log(line, to: log) }
+        let rotated = try fm.attributesOfItem(atPath: log.path + ".1")[.size] as? Int
+        let kept = try String(contentsOf: log, encoding: .utf8)
+        check(rotated == 6 << 20 && kept == "first\nsecond\n",
+              "a full log rotates once and keeps its history")
         do {
             _ = try DiskReport.read(.folder(direct.path))
             check(false, "missing folder must fail a scan")

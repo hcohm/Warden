@@ -37,6 +37,12 @@ func testMeasurements() {
     _ = counters.change(a, 123)
     counters.begin(at: date.addingTimeInterval(91))
     check(counters.change(born, 10_000_000).first == 0, "rollback discards all baselines including omitted rows")
+    counters = CounterWindow()
+    counters.begin(at: date.addingTimeInterval(0.4))
+    counters.begin(at: date.addingTimeInterval(2.4))
+    check(counters.change(proc(44, "/tmp/copy", age: 0), 4_000_000_000).first == 4_000_000_000 &&
+          counters.change(proc(45, "/tmp/older", age: 1), 4_000_000_000).first == 0,
+          "a process born in the same second as the last sample counts, an older one does not")
     testAccounting()
 
     let header = ",bytes_in,bytes_out,\n"

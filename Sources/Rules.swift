@@ -82,12 +82,13 @@ extension Monitor {
                 }
                 let services = current.compactMap { jobs[$0.pid] }.filter { !automatic || $0.hasPrefix("gui/") }
                 let plan = Launchd.Plan(services, before: before)
-                self.commitRule(entry, plan: plan, warnings: warnings, quit: quit ? current : [], automatic: automatic)
+                self.commitRule(entry, plan: plan, warnings: warnings, quit: quit ? current : [], jobs: jobs, automatic: automatic)
             }
         }
     }
 
-    private func commitRule(_ entry: BlockEntry, plan: Launchd.Plan, warnings: [String], quit targets: [Proc], automatic: Bool) {
+    private func commitRule(_ entry: BlockEntry, plan: Launchd.Plan, warnings: [String], quit targets: [Proc],
+                            jobs: [Int32: String], automatic: Bool) {
         var pending = entry
         if !plan.change.isEmpty {
             // A cancelled or interrupted request should never activate a new block.
@@ -96,7 +97,13 @@ extension Monitor {
             pending.recovery = "Change in progress or interrupted. Restore to undo."
         }
         if !automatic || !plan.change.isEmpty {
-            guard storeRule(pending) else { isManagingRules = false; return }
+            guard storeRule(pending) else {
+                isManagingRules = false
+                // The block itself is already saved. Its launch job stays enabled, because nothing could
+                // undo an unrecorded change. Still ask once instead of failing the same save every sample.
+                if automatic { requestQuit(targets, for: entry, jobs: jobs, automatic: true) }
+                return
+            }
         }
         let journal = pending
         ruleSession.worker.async {
@@ -122,22 +129,28 @@ extension Monitor {
                 if !automatic || !result.errors.isEmpty || !plan.unavailable.isEmpty || !warnings.isEmpty {
                     let title = !result.errors.isEmpty ? "Rule change incomplete" :
                         final.killOnSight ? "Block active" : count > 0 ? "Autostart updated" : "No new startup changes"
-                    self.raise("\(title) · \(entry.rule.label)", notes.joined(separator: " "), notify: false)
+                    let body = notes.joined(separator: " ")
+                    if automatic { self.raiseOnce("\(title) · \(entry.rule.label)", body, rule: entry.id) }
+                    else { self.raise("\(title) · \(entry.rule.label)", body, notify: false) }
                 }
-                guard !targets.isEmpty, automatic || result.errors.isEmpty else { return }
-                let status = Killer.eligibility(self.procs, whitelist: self.whitelist)
-                let keys = Set(targets.map(\.key))
-                let remaining = self.procs.filter {
-                    keys.contains($0.key) && status[$0.pid] == .eligible && entry.matches($0)
-                        && (!automatic || $0.uid == getuid())
-                }
-                self.ruleSession.remember(remaining)
-                let origin: Killer.Origin = entry.killOnSight
-                    ? .block(id: entry.id)
-                    : .stopAutostart(saved: self.blocklist.first { $0.id == entry.id })
-                Killer.kill(remaining, force: false, origin: origin)
+                if automatic || result.errors.isEmpty { self.requestQuit(targets, for: entry, jobs: jobs, automatic: automatic) }
             }
         }
+    }
+
+    /// Check again before quitting: saving the rule and changing its launch jobs takes time.
+    private func requestQuit(_ targets: [Proc], for entry: BlockEntry, jobs: [Int32: String], automatic: Bool) {
+        let status = Killer.eligibility(procs, whitelist: whitelist)
+        let keys = Set(targets.map(\.key))
+        let remaining = procs.filter {
+            keys.contains($0.key) && status[$0.pid] == .eligible && entry.matches($0)
+                && (!automatic || $0.uid == getuid())
+        }
+        ruleSession.remember(remaining)
+        let origin: Killer.Origin = entry.killOnSight
+            ? .block(id: entry.id)
+            : .stopAutostart(saved: blocklist.first { $0.id == entry.id })
+        Killer.kill(remaining, force: false, origin: origin, jobs: jobs)
     }
 
     func undoBlock(_ entry: BlockEntry) { restoreRules([entry]) }

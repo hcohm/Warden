@@ -156,14 +156,14 @@ enum Killer {
     /// before delivery also catches exit, exec or PID reuse while waiting for main.
     private struct Marker: Equatable {
         let start: UInt64
-        let path: String
+        let path: String?  // nil once the executable is deleted; that process must still be quittable
 
         static func read(_ p: Proc) -> Marker? {
             var info = proc_bsdinfo()
             let size = Int32(MemoryLayout<proc_bsdinfo>.stride)
             guard proc_pidinfo(p.pid, PROC_PIDTBSDINFO, 0, &info, size) == size,
-                  info.pbi_uid == p.uid, let path = Sampler.pidPath(p.pid) else { return nil }
-            return Marker(start: info.pbi_start_tvsec * 1_000_000 + info.pbi_start_tvusec, path: path)
+                  info.pbi_uid == p.uid else { return nil }
+            return Marker(start: info.pbi_start_tvsec * 1_000_000 + info.pbi_start_tvusec, path: Sampler.pidPath(p.pid))
         }
     }
 
@@ -192,6 +192,7 @@ enum Killer {
 
     struct Delivery {
         var requested: [Proc] = []
+        var helpers: [Proc] = []  // not signalled: they exit with their app
         var refused: [Proc] = []
         var cancelled: [Proc] = []
         var privileged: [Proc] = []
@@ -200,13 +201,21 @@ enum Killer {
 
     /// The callback is the sole local signal path. Report refusals without retrying
     /// or escalating a normal quit, even when the process remains alive.
-    static func deliver(_ live: [Proc], allowed: Set<String>, force: Bool, origin: Origin,
+    static func deliver(_ live: [Proc], allowed: Set<String>, force: Bool, origin: Origin, apps: Set<Int32> = [],
                         send: (Proc, Bool) -> Result) -> Delivery {
+        let force = force && origin.permitsForce
         var delivery = Delivery()
+        // Browser and Electron windows live in child processes. Ending those would destroy the unsaved
+        // work their app is about to ask about, so a normal quit leaves them to exit with the app.
+        // Resolve the paths: an app in /private/var can start its helpers as /var.
+        func bundle(_ p: Proc) -> String { (p.appKey as NSString).resolvingSymlinksInPath }
+        let quitting = force ? [:] : Dictionary(live.filter { apps.contains($0.pid) && allowed.contains($0.key) }
+            .map { ($0.pid, bundle($0)) }, uniquingKeysWith: { first, _ in first })
         for p in live {
             guard allowed.contains(p.key) else { delivery.cancelled.append(p); continue }
             guard p.uid == getuid() else { delivery.privileged.append(p); continue }
-            switch send(p, force && origin.permitsForce) {
+            if let app = quitting[p.ppid], app == bundle(p) { delivery.helpers.append(p); continue }
+            switch send(p, force) {
             case .requested: delivery.requested.append(p)
             case .refused: delivery.refused.append(p)
             case .changed: delivery.changed.append(p)
@@ -215,22 +224,23 @@ enum Killer {
         return delivery
     }
 
+    /// `jobs` maps pids to launch jobs that should stay stopped after their process quits.
     @MainActor
-    static func kill(_ targets: [Proc], force: Bool, origin: Origin = .manual) {
+    static func kill(_ targets: [Proc], force: Bool, origin: Origin = .manual, jobs: [Int32: String] = [:]) {
         guard !targets.isEmpty else { return }
         DispatchQueue.global(qos: .userInitiated).async {
             let probe = Probe(targets)
-            DispatchQueue.main.async { complete(targets, probe: probe, force: force, origin: origin) }
+            DispatchQueue.main.async { complete(targets, probe: probe, force: force, origin: origin, jobs: jobs) }
         }
     }
 
     @MainActor
-    private static func complete(_ targets: [Proc], probe: Probe, force: Bool, origin: Origin) {
+    private static func complete(_ targets: [Proc], probe: Probe, force: Bool, origin: Origin, jobs: [Int32: String]) {
         let mon = Monitor.shared
         let session = UserDefaults.standard.bool(forKey: Keys.enforce) ? mon.ruleSession.enforcementID : nil
         let allowed = origin.permitted(probe.live, in: mon.procs, whitelist: mon.whitelist,
                                        blocks: mon.blocklist, enforceSession: session)
-        var delivery = deliver(probe.live, allowed: allowed, force: force, origin: origin) { p, force in
+        var delivery = deliver(probe.live, allowed: allowed, force: force, origin: origin, apps: guiAppPids()) { p, force in
             let app = NSRunningApplication(processIdentifier: p.pid)
             if case .enforce = origin, app?.activationPolicy != .regular { return .changed }
             guard let marker = probe.markers[p.key], marker == Marker.read(p) else { return .changed }
@@ -244,33 +254,53 @@ enum Killer {
         }
         let privileged = delivery.privileged
         if !privileged.isEmpty {
-            if let error = killPrivileged(privileged, force: force && origin.permitsForce) {
-                mon.raise("Administrator request incomplete", error + " · " + names(privileged), notify: false)
+            if let error = killPrivileged(privileged, force: force && origin.permitsForce, jobs: jobs) {
+                report("Administrator request incomplete", error + " · " + names(privileged), origin: origin)
             } else {
                 delivery.requested += privileged
             }
         }
         if !delivery.refused.isEmpty {
-            mon.raise("Quit request refused or process exited", names(delivery.refused), notify: false)
+            report("Quit request refused or process exited", names(delivery.refused), origin: origin)
         }
         if !delivery.cancelled.isEmpty {
-            mon.raise("Quit cancelled after a rule or process change", names(delivery.cancelled), notify: false)
+            report("Quit cancelled after a rule or process change", names(delivery.cancelled), origin: origin)
         }
         let skipped = targets.count - probe.live.count + delivery.changed.count
         if skipped > 0 {
-            mon.raise("Skipped \(skipped) \(skipped == 1 ? "process" : "processes")", "They exited, changed, or could not be verified.", notify: false)
+            report("Skipped \(skipped) \(skipped == 1 ? "process" : "processes")", "They exited, changed, or could not be verified.",
+                   origin: origin)
         }
-        let requested = delivery.requested
+        let requested = delivery.requested, helpers = delivery.helpers
         guard !requested.isEmpty else { return }
         let title = force && origin.permitsForce ? "Force quit requested" : "Quit requested"
-        mon.raise(origin.label.map { "\($0) · \(title)" } ?? title, names(requested), notify: false)
+        // An app that closes right after opening looks like a crash unless Warden says so.
+        var enforced = false
+        if case .enforce = origin { enforced = true }
+        report(origin.label.map { "\($0) · \(title)" } ?? title, names(requested), origin: origin, notify: enforced)
         DispatchQueue.global().asyncAfter(deadline: .now() + 6) {
-            let alive = verified(requested, against: Sampler.identities(requested.map(\.pid)))
-            guard !alive.isEmpty else { return }
-            DispatchQueue.main.async {
-                mon.raise("\(alive.count) still running after quit request", names(alive), notify: false)
+            func gone(_ pid: Int32) -> Bool { Darwin.kill(pid, 0) != 0 && errno == ESRCH }
+            // A helper that outlived its app needs its own request.
+            let orphans = helpers.filter { gone($0.ppid) }
+            for p in orphans {
+                if let marker = probe.markers[p.key], marker == Marker.read(p) { Darwin.kill(p.pid, SIGTERM) }
             }
+            // Disabling a loaded KeepAlive job doesn't stop launchd restarting it. Unload it, but only
+            // once its process is gone: bootout force-quits whatever is still closing.
+            for p in requested where gone(p.pid) {
+                if let job = jobs[p.pid], job.hasPrefix("gui/") { Sampler.run("/bin/launchctl", ["bootout", job]) }
+            }
+            let asked = requested + orphans
+            let alive = verified(asked, against: Sampler.identities(asked.map(\.pid)))
+            guard !alive.isEmpty else { return }
+            DispatchQueue.main.async { report("\(alive.count) still running after quit request", names(alive), origin: origin) }
         }
+    }
+
+    @MainActor
+    private static func report(_ title: String, _ body: String, origin: Origin, notify: Bool = false) {
+        let mon = Monitor.shared
+        if case .block(let id) = origin { mon.raiseOnce(title, body, rule: id) } else { mon.raise(title, body, notify: notify) }
     }
 
     private static func names(_ procs: [Proc]) -> String {
@@ -279,22 +309,27 @@ enum Killer {
 
     /// One admin prompt for all root targets. Compare start time and executable again
     /// after authorization. Only use a base64 representation of the path in the shell.
-    private static func killPrivileged(_ procs: [Proc], force: Bool) -> String? {
-        guard let script = privilegedScript(procs, force: force) else { return "no verifiable targets" }
+    private static func killPrivileged(_ procs: [Proc], force: Bool, jobs: [Int32: String]) -> String? {
+        guard let script = privilegedScript(procs, force: force, jobs: jobs) else { return "no verifiable targets" }
         return runAsAdmin(script)
     }
 
-    static func privilegedScript(_ procs: [Proc], force: Bool) -> String? {
+    static func privilegedScript(_ procs: [Proc], force: Bool, jobs: [Int32: String] = [:]) -> String? {
         let safe = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789 :")
         let sig = force ? "-KILL" : "-TERM"
         let lines = procs.compactMap { p -> String? in
             guard p.pid > 1, !p.start.isEmpty, p.start.unicodeScalars.allSatisfy(safe.contains),
                   p.path.hasPrefix("/") else { return nil }
             let expected = Data((p.path + "\n").utf8).base64EncodedString()
+            // Unload a system job after its process quits, as complete() does for user jobs.
+            let job = jobs[p.pid].flatMap { Launchd.domain($0) == "system" ? $0 : nil }
+            let unload = job.map { " && { (/bin/sleep 6; /bin/kill -0 \(p.pid) || /bin/launchctl bootout \($0)) >/dev/null 2>&1 & }" } ?? ""
+            // ps can print a bare name such as "login". Only a full path can be compared.
             return "[ \"$(echo $(/bin/ps -o lstart= -p \(p.pid)))\" = '\(p.start)' ] && " +
                 "[ \"$(echo $(/bin/ps -o uid= -p \(p.pid)))\" = '\(p.uid)' ] && " +
-                "[ \"$(/bin/ps -o comm= -p \(p.pid) | /usr/bin/base64)\" = '\(expected)' ] && " +
-                "/bin/kill \(sig) \(p.pid) || failed=1"
+                "case \"$(/bin/ps -o comm= -p \(p.pid))\" in /*) " +
+                "[ \"$(/bin/ps -o comm= -p \(p.pid) | /usr/bin/base64)\" = '\(expected)' ];; esac && " +
+                "/bin/kill \(sig) \(p.pid)\(unload) || failed=1"
         }
         guard !lines.isEmpty, lines.count == procs.count else { return nil }
         return "export LC_ALL=C; failed=0; " + lines.joined(separator: "; ") + "; exit $failed"

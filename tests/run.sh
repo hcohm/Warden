@@ -15,8 +15,8 @@ cleanup() {
   # Clean up only the submitted fixture if its executable is still ours.
   if [[ -f "$T/launch-job" ]]; then
     local target="gui/$(id -u)/local.warden.selftest"
+    launchctl enable "$target" 2>/dev/null || true
     if launchctl print "$target" 2>/dev/null | grep -Fq "${T:A}/fake/sleeper"; then
-      launchctl enable "$target" 2>/dev/null || true
       launchctl bootout "$target" 2>/dev/null || true
     fi
   fi

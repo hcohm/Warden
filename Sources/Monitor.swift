@@ -399,6 +399,12 @@ final class Monitor: ObservableObject {
         UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: a.id.uuidString, content: c, trigger: nil))
     }
 
+    /// For rules acting on their own. Something that keeps relaunching gets one alert per outcome
+    /// every ten minutes, so it can't push saved incidents off the list.
+    func raiseOnce(_ title: String, _ body: String, rule: String) {
+        if cooledDown("rule:\(rule):\(title)", 600, at: Date()) { raise(title, body, notify: false) }
+    }
+
     func muted(_ kind: Incident.Kind) -> Bool { (mutes[kind.rawValue] ?? .distantPast) > Date() }
 
     func mute(_ kind: Incident.Kind, seconds: TimeInterval?) {
@@ -406,8 +412,9 @@ final class Monitor: ObservableObject {
         saveState()
     }
 
-    nonisolated private static func log(_ line: String, to logURL: URL) {
-        let size = (try? logURL.resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? 0
+    nonisolated static func log(_ line: String, to logURL: URL) {
+        // A URL caches its resource values, and off the main thread nothing clears them.
+        let size = (try? FileManager.default.attributesOfItem(atPath: logURL.path))?[.size] as? Int ?? 0
         if size > 5 << 20 {
             let old = logURL.appendingPathExtension("1")
             try? FileManager.default.removeItem(at: old)
@@ -492,6 +499,7 @@ final class Monitor: ObservableObject {
     }
 
     private var savePending = false
+    private var saveFailed = false
 
     func saveState(flush: Bool = false) {
         guard !preview else { return }
@@ -517,8 +525,14 @@ final class Monitor: ObservableObject {
         storage.async {
             do {
                 try JSONEncoder().encode(snapshot).write(to: url, options: .atomic)
+                DispatchQueue.main.async {
+                    if self.saveFailed { self.saveFailed = false; self.storageError = nil }
+                }
             } catch {
-                DispatchQueue.main.async { self.storageError = "Couldn’t save history. " + error.localizedDescription }
+                DispatchQueue.main.async {
+                    self.saveFailed = true
+                    self.storageError = "Couldn’t save history. " + error.localizedDescription
+                }
             }
         }
     }

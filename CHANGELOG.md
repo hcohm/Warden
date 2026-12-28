@@ -34,6 +34,7 @@ Warden is in **alpha**: anything may still change between releases. The app itse
 - Sequential writers receive separate growth estimates. Shared growth is counted once per folder. Quiet now requires both disk and network readings and describes only the latest sample.
 - Failed or cancelled startup restoration retains the unresolved jobs for retry. A cancelled disk scan no longer shows a previous folder’s total.
 - Quit and force quit have explicit confirmation and result reporting. The default confirmation action cancels.
+- Quitting an app no longer ends its helper processes while it may still be asking you to save. This matters most for browsers and Electron apps.
 - Warden saves history in the background, finishes pending writes on quit and reports problems loading or saving state.
 
 ## [0.2.0-alpha.1] - 2026-10-02

@@ -53,6 +53,8 @@ func runSuite() {
     for p in Sampler.processes() where p.verifying { _ = Sampler.bundleInfo(p.bundlePath ?? p.path) }  // finish signature checks
     let procs = Sampler.processes()
     check(procs.contains { $0.pid == a && !$0.verifying }, "fixture verification completed while other processes can still launch")
+    check(!procs.contains { !$0.path.hasPrefix("/") && Sampler.pidPath($0.pid) != nil },
+          "every process has a full path, including root’s login above a terminal’s shells")
     let cands = Killer.candidates(procs, whitelist: wl, guiApps: Killer.guiAppPids())
     check(cands.contains { $0.proc.pid == a && $0.group == .background }, "orphan sleeper is a background candidate")
     let hasClaude = FileManager.default.fileExists(atPath: "/Applications/Claude.app")
@@ -102,6 +104,12 @@ func runSuite() {
     _ = Sampler.run("/bin/sh", ["-c", Killer.privilegedScript([pa], force: false)!])
     Thread.sleep(forTimeInterval: 0.3)
     check(!alive(a), "script kills when identity matches")
+    let bareOut = Sampler.run("/bin/bash", ["-c", "(exec -a sleeper '\(dir)/fake/sleeper' 300) >/dev/null 2>&1 & echo $!"])
+    Thread.sleep(forTimeInterval: 0.5)
+    let bare = find(Int32(bareOut.trimmingCharacters(in: .whitespacesAndNewlines))!)!
+    _ = Sampler.run("/bin/sh", ["-c", Killer.privilegedScript([bare], force: false)!])
+    Thread.sleep(forTimeInterval: 0.3)
+    check(bare.path.hasSuffix("/fake/sleeper") && !alive(bare.pid), "script handles a process that ps reports by bare name")
 
     // Exercise the production asynchronous verification and delivery path.
     func waitForAction(_ complete: () -> Bool) {
@@ -196,6 +204,9 @@ func runSuite() {
     unlink(gone)
     fp = Sampler.processes().first { $0.pid == fs2 }!
     check(Flags.of(fp, ctx).contains { $0.label == "Binary deleted" }, "flag: executable deleted while running")
+    Killer.kill([fp], force: false)
+    waitForAction { !alive(fs2) }
+    check(!alive(fs2), "a process whose executable was deleted can still be quit")
     // helper of an app that isn't running
     let fake = fdir + "/Fakeapp.app"
     try! FileManager.default.createDirectory(atPath: fake + "/Contents/MacOS", withIntermediateDirectories: true)
@@ -266,14 +277,22 @@ func runSuite() {
     check(Launchd.change([jobTarget], disable: true).errors.isEmpty, "disable verified for disposable startup job")
     check(Launchd.states([jobTarget])[jobTarget] == .disabled, "launchd stored the disabled state")
     check(Launchd.jobs()[verifiedPID] == jobTarget && alive(verifiedPID), "disable keeps a running process alive")
+    // `launchctl submit` jobs are KeepAlive, so launchd starts another copy as soon as this one quits.
+    let service = find(verifiedPID)!
+    Monitor.shared.procs = [service]
+    Killer.kill([service], force: false, origin: .stopAutostart(saved: nil), jobs: [verifiedPID: jobTarget])
+    waitForAction { !alive(verifiedPID) }
+    // Wait for the job to unload. Not running proves nothing: launchd delays restarting a short-lived job.
+    let loaded = { Sampler.runCommand("/bin/launchctl", ["print", jobTarget]).succeeded }
+    let settled = Date().addingTimeInterval(12)
+    while loaded(), Date() < settled { RunLoop.main.run(until: Date().addingTimeInterval(0.25)) }
+    check(!alive(verifiedPID) && !loaded(), "disable and quit stops launchd from restarting a KeepAlive job")
     let recovery = Launchd.restore([jobTarget])
     check(recovery.errors.isEmpty && recovery.states[jobTarget] == .enabled, "undo re-enables and verifies the launch job")
     if recovery.states[jobTarget] != .enabled {
         _ = Sampler.runCommand("/bin/launchctl", ["enable", jobTarget])
     }
-    check(Sampler.runCommand("/bin/launchctl", ["bootout", jobTarget]).succeeded, "removed disposable launch job")
-    Thread.sleep(forTimeInterval: 1)
-    check(!Launchd.jobs().values.contains(jobTarget) && !alive(verifiedPID), "job gone and process stopped")
+    _ = Sampler.runCommand("/bin/launchctl", ["bootout", jobTarget])
 
     print(fails == 0 ? "ALL PASS" : "\(fails) FAILED")
     exit(fails == 0 ? 0 : 1)

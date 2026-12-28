@@ -47,8 +47,11 @@ struct CounterWindow {
                                  second: second >= prior.second ? second - prior.second : 0,
                                  elapsed: max(0.5, now.timeIntervalSince(prior.date)))
         }
+        // ps reports whole seconds, so a process born just after the last sample can look older than it.
+        // Without a reading of its own, nothing it wrote has been counted yet.
         guard let previousSample, now.timeIntervalSince(previousSample) <= maxGap,
-              let start = Flags.started(p), start > previousSample, start <= now else {
+              let start = Flags.started(p), start <= now,
+              start.timeIntervalSince1970 >= previousSample.timeIntervalSince1970.rounded(.down) else {
             return CounterChange(path: p.path, start: now)
         }
         return CounterChange(path: p.path, start: start, first: first, second: second,

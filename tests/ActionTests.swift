@@ -56,7 +56,38 @@ func testActions() {
     }
     check(confirmed.requested.count == 1, "an explicitly approved manual force request uses the selected action")
 
-    let suite = "local.warden.tests." + UUID().uuidString
+    // The temporary folder is really in /private/var. An app there can start its helpers as /var.
+    let bundle = FileManager.default.temporaryDirectory.appendingPathComponent("Editor-\(UUID().uuidString).app").path
+    try? FileManager.default.createDirectory(atPath: bundle, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(atPath: bundle) }
+    let editor = Proc(pid: 93002, ppid: 1, uid: getuid(), cpu: 0, rss: 0, start: "two", path: "/private\(bundle)/Contents/MacOS/Editor")
+    let helper = Proc(pid: 93003, ppid: editor.pid, uid: getuid(), cpu: 0, rss: 0, start: "three",
+                      path: "\(bundle)/Contents/Frameworks/Editor Helper.app/Contents/MacOS/Editor Helper")
+    let tool = Proc(pid: 93004, ppid: editor.pid, uid: getuid(), cpu: 0, rss: 0, start: "four", path: "/opt/bin/server")
+    for force in [false, true] {
+        let all = [helper, editor, tool]
+        var asked: [Int32] = []
+        let result = Killer.deliver(all, allowed: Set(all.map(\.key)), force: force, origin: .purge, apps: [editor.pid]) { p, _ in
+            asked.append(p.pid)
+            return .requested
+        }
+        check(asked == (force ? all : [editor, tool]).map(\.pid) && result.helpers.map(\.pid) == (force ? [] : [helper.pid]),
+              force ? "force quit reaches an app’s helpers" : "a normal quit never ends the helpers of an app that may be asking to save")
+    }
+
+    let repeats = Monitor(preview: true)
+    for _ in 0..<3 { repeats.raiseOnce("Block · Quit requested", "", rule: "one") }
+    repeats.raiseOnce("Block · Quit requested", "", rule: "two")
+    check(repeats.alerts.count == 2, "a blocked process that keeps relaunching cannot flood the alert list")
+
+    let root = Proc(pid: 93005, ppid: 1, uid: 0, cpu: 0, rss: 0, start: "Mon Jan 1 00:00:00 2001", path: "/opt/daemon")
+    let script = Killer.privilegedScript([root], force: false, jobs: [root.pid: "system/test.daemon"]) ?? ""
+    check(script.contains("/bin/launchctl bootout system/test.daemon") &&
+          Sampler.runCommand("/bin/sh", ["-n", "-c", script]).succeeded &&
+          Killer.privilegedScript([root], force: false, jobs: [root.pid: "system/x; reboot"])?.contains("reboot") == false,
+          "a system job is unloaded after its process quits and an unsafe label never reaches the shell")
+
+    let suite = CommandLine.arguments[1] + "/preferences"  // a path keeps the file out of ~/Library/Preferences
     guard let store = UserDefaults(suiteName: suite) else { check(false, "isolated preference store"); return }
     defer { store.removePersistentDomain(forName: suite) }
     store.set(["legacy"], forKey: "whitelist")

@@ -81,7 +81,6 @@ enum Sampler {
         let result = runCommand("/bin/ps", ["-axo", "pid=,ppid=,uid=,%cpu=,rss=,lstart=,comm="])
         guard result.succeeded else { return [] }
         let out = result.output
-        let me = getuid()
         var res: [Proc] = []
         res.reserveCapacity(1024)
         for line in out.split(separator: "\n") {
@@ -90,7 +89,9 @@ enum Sampler {
                   let cpu = Double(next()), let rss = UInt64(next()) else { continue }
             let start = (0..<5).map { _ in String(next()) }.joined(separator: " ")
             var path = rest()
-            if !path.hasPrefix("/"), uid == me, let full = pidPath(pid) { path = full }
+            // Terminal's `login` is root's and has a bare name. Without its path, nothing started
+            // from a terminal has a complete ancestry.
+            if !path.hasPrefix("/"), let full = pidPath(pid) { path = full }
             var p = Proc(pid: pid, ppid: ppid, uid: uid, cpu: cpu, rss: rss * 1024, start: start, path: path)
             if let b = p.bundlePath {
                 (p.bundleID, p.teamID, p.verifying) = bundleInfoAsync(b)
