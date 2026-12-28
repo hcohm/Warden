@@ -7,9 +7,22 @@ struct WardenAlert: Identifiable, Codable {
     let date: Date
     let title: String
     let body: String
+    var incident: Incident? = nil
+
+    func matches(_ query: String) -> Bool {
+        if query.isEmpty || title.localizedCaseInsensitiveContains(query) || body.localizedCaseInsensitiveContains(query) { return true }
+        guard let incident else { return false }
+        return incident.kind.rawValue.localizedCaseInsensitiveContains(query)
+            || incident.subject?.localizedCaseInsensitiveContains(query) == true
+            || incident.contributors.contains { $0.path.localizedCaseInsensitiveContains(query) }
+            || incident.folders.contains { folder in
+                folder.path.localizedCaseInsensitiveContains(query)
+                    || folder.writers.contains { $0.localizedCaseInsensitiveContains(query) }
+            }
+    }
 }
 
-struct FreeSample { let date: Date; let free: Int64 }
+struct FreeSample: Codable { let date: Date; let free: Int64 }
 
 enum Keys {
     static let writeAlertGB = "writeAlertGB"
@@ -28,15 +41,22 @@ enum Keys {
             dropAlertGB: 5.0,
             lowFreeGB: 15.0,
             enforce: false,
-            resolveHosts: true,
+            resolveHosts: false,
             uploadAlertGB: 1.0,
             notifyNewDest: false,
+            "redactNotifications": true,
         ])
     }
 }
 
+@MainActor
 final class Monitor: ObservableObject {
+    #if WARDEN_TESTS
+    static let shared = Monitor(preview: true)
+    #else
     static let shared = Monitor()
+    #endif
+    let preview: Bool
 
     @Published var procs: [Proc] = []
     @Published var cpuTotal: Double = 0
@@ -47,47 +67,45 @@ final class Monitor: ObservableObject {
     @Published var totals: [String: UInt64] = [:]     // exe path -> bytes written since totalsSince
     @Published var totalsSince = Date()
     @Published var alerts: [WardenAlert] = []
-    @Published var unseen = 0
-    @Published var whitelist: [WLEntry] = WLEntry.load() {
-        didSet { WLEntry.save(whitelist) }
+    @Published private(set) var unread = Set<UUID>()
+    var unseen: Int { unread.count }
+    @Published var alertSearch = ""
+    let protectionUnavailable: Bool
+    @Published var whitelist: [WLEntry] {
+        didSet { if !preview && !protectionUnavailable { WLEntry.save(whitelist) } }
     }
     // network
     @Published var net: [Int32: NetProc] = [:]
     @Published var netRateIn = 0.0
     @Published var netRateOut = 0.0
-    @Published var netTotals: [String: NetTotal] = [:]   // exe path -> traffic since totalsSince
+    @Published var netTotals: [String: NetTotal] = [:]   // exe path -> traffic since networkSince
     @Published var newDests: [NetEvent] = []             // first time an app talked to an address
     // file activity
     @Published var openWrites: [Int32: [OpenFile]] = [:]
     @Published var files = FileSnapshot()
     /// Privacy grants by TCC client; nil = TCC databases unreadable (no Full Disk Access).
     @Published var tccGrants: [String: Set<String>]?
-    /// Destructive action waiting for confirmation, shown as a card inside the popup.
+    /// Destructive action awaiting confirmation in the Inspector.
     @Published var confirm: ConfirmRequest?
-    /// Processes whose autostart Warden switched off, and those it kills on sight.
-    @Published var blocklist: [BlockEntry] = BlockEntry.load() {
-        didSet { BlockEntry.save(blocklist) }
-    }
+    /// Processes whose autostart Warden switched off, and those it requests to quit.
+    @Published var blocklist: [BlockEntry]
     /// Process shown in the detail view, if any.
-    @Published var selectedPid: Int32?
+    @Published var selectedProcess: Proc?
+    @Published var sampleStatus: String?
+    @Published var lastSampleAt: Date?
+    @Published var networkAvailable = false
+    var history = AppHistory()
+    @Published var isManagingRules = false
+    let ruleSession = RuleSession()
 
     let memTotal = ProcessInfo.processInfo.physicalMemory
-    private let q = DispatchQueue(label: "warden.sampler", qos: .utility)
+    private let sampler = SamplingWorker()
     private var timer: Timer?
     private var tickCount = 0
-    private var lastTick = Date()
     private var sampling = false  // main thread; skip ticks while a sample is still running
-    // sampler-queue state
-    private var lastWritten: [Int32: (key: String, bytes: UInt64)] = [:]
-    private var lastPids: Set<Int32> = []
-    private var firstSample = true
-    private var lastNet: [Int32: (name: String, bytesIn: UInt64, bytesOut: UInt64)] = [:]
-    private var prevOpenSizes: [Int32: [String: Int64]] = [:]
-    private var writerSeen: [Int32: (paths: [String], at: Date)] = [:]
     // main-thread state
-    private var windows: [String: [(Date, UInt64)]] = [:]
-    private var upWindows: [String: [(Date, UInt64)]] = [:]
-    private var knownDests: [String: Set<String>] = [:]  // exe path -> remote IPs seen
+    var windows: [String: [(Date, UInt64)]] = [:]
+    var upWindows: [String: [(Date, UInt64)]] = [:]
     private var netSeeded = false
     private let fs = FSWatcher(ignore: [])
     private var lastAlertAt: [String: Date] = [:]
@@ -97,19 +115,26 @@ final class Monitor: ObservableObject {
         let id = Bundle.main.bundleIdentifier ?? "local.warden.app"
         return id == "local.warden.app" ? "Warden" : id
     }()
-    private let supportDir: URL = {
+    private lazy var supportDir: URL = {
         let d = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
             .appendingPathComponent(Monitor.dataName, isDirectory: true)
         try? FileManager.default.createDirectory(at: d, withIntermediateDirectories: true)
         return d
     }()
-    private let logURL = FileManager.default.homeDirectoryForCurrentUser
+    let logURL = FileManager.default.homeDirectoryForCurrentUser
         .appendingPathComponent("Library/Logs/\(Monitor.dataName).log")
 
-    private init() {
+    init(preview: Bool = false) {
+        self.preview = preview
+        let protection = preview ? [] : WLEntry.load()
+        protectionUnavailable = protection == nil
+        whitelist = protection ?? []
+        blocklist = preview ? [] : BlockEntry.load()
+        guard !preview else { return }
         loadState()
-        UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) { _, _ in }
-        timer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in self?.tick() }
+        timer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated { self?.tick() }
+        }
         timer?.tolerance = 0.3
         fs.start()
         tick()
@@ -121,365 +146,409 @@ final class Monitor: ObservableObject {
     private func tick() {
         guard !sampling else { return }
         sampling = true
-        let now = Date()
-        let dt = max(0.5, now.timeIntervalSince(lastTick))
-        lastTick = now
         tickCount += 1
-        let sampleDisk = tickCount % 15 == 1   // every ~30 s
-        let inspect = selectedPid
-        q.async { [weak self] in
-            guard let self else { return }
-            var list = Sampler.processes()
-            let prevPids = self.lastPids
-            let me = getuid()
-            var newLast: [Int32: (key: String, bytes: UInt64)] = [:]
-            var deltas: [String: UInt64] = [:]
-            var rateTotal = 0.0
-            for i in list.indices {
-                let p = list[i]
-                guard let w = Sampler.diskWritten(p.pid) else { continue }
-                list[i].written = w
-                var d: UInt64 = 0
-                if let prev = self.lastWritten[p.pid], prev.key == p.key {
-                    d = w >= prev.bytes ? w - prev.bytes : 0
-                } else if !self.firstSample && !prevPids.contains(p.pid) {
-                    d = w  // born since last sample: everything it wrote is new
-                }
-                newLast[p.pid] = (p.key, w)
-                list[i].writeRate = Double(d) / dt
-                rateTotal += list[i].writeRate
-                if d > 0 { deltas[p.path, default: 0] += d }
+        let tick = tickCount
+        let inspect = selectedProcess?.key
+        Task(priority: .utility) {
+            defer { sampling = false }
+            guard let frame = await sampler.read(tick: tick, inspect: inspect, watcher: fs) else {
+                history.markGap()
+                sampleStatus = "Process list unavailable. Showing the last good sample."
+                return
             }
-            self.lastWritten = newLast
-            self.lastPids = Set(list.map(\.pid))
-            let firstSample = self.firstSample
-            self.firstSample = false
-
-            // Who writes to what: scan open files only of processes that just wrote (plus the one
-            // being inspected), and hand the result to the FSEvents watcher for attribution.
-            var open: [Int32: [OpenFile]] = [:]
-            for p in list where p.uid == me && (p.writeRate > 0 || p.pid == inspect) {
-                var files = FDScan.writableFiles(p.pid)
-                let prev = self.prevOpenSizes[p.pid] ?? [:]
-                for i in files.indices {
-                    if let s = prev[files[i].path] { files[i].growth = Double(files[i].size - s) / dt }
-                }
-                if !files.isEmpty { open[p.pid] = files.sorted { ($0.growth, $0.size) > ($1.growth, $1.size) } }
-            }
-            self.prevOpenSizes = open.mapValues { Dictionary($0.map { ($0.path, $0.size) }, uniquingKeysWith: { a, _ in a }) }
-            for (pid, files) in open { self.writerSeen[pid] = (files.map(\.path), now) }
-            let live = Set(list.map(\.pid))
-            self.writerSeen = self.writerSeen.filter { now.timeIntervalSince($0.value.at) < 10 && live.contains($0.key) }
-            var writers: [String: [Int32]] = [:]
-            for (pid, v) in self.writerSeen { for path in v.paths { writers[path, default: []].append(pid) } }
-            self.fs.setWriters(writers)
-            self.fs.observe(open.flatMap { pid, files in files.map { (pid, $0.path, $0.size) } })
-
-            // Network: nettop counters are cumulative, so rates come from deltas.
-            var net = NetSampler.sample()
-            let pathOf = Dictionary(list.map { ($0.pid, $0.path) }, uniquingKeysWith: { a, _ in a })
-            var netDeltas: [String: (UInt64, UInt64)] = [:]
-            var dests: [NetEvent] = []
-            var netIn = 0.0, netOut = 0.0
-            for (pid, np) in net {
-                var np = np
-                var di: UInt64 = 0, dout: UInt64 = 0
-                if let prev = self.lastNet[pid], prev.name == np.name {
-                    di = np.bytesIn >= prev.bytesIn ? np.bytesIn - prev.bytesIn : 0
-                    dout = np.bytesOut >= prev.bytesOut ? np.bytesOut - prev.bytesOut : 0
-                } else if !firstSample && !prevPids.contains(pid) {
-                    (di, dout) = (np.bytesIn, np.bytesOut)
-                }
-                np.rateIn = Double(di) / dt
-                np.rateOut = Double(dout) / dt
-                netIn += np.rateIn
-                netOut += np.rateOut
-                net[pid] = np
-                let path = pathOf[pid] ?? np.name
-                if di + dout > 0 {
-                    let cur = netDeltas[path] ?? (0, 0)
-                    netDeltas[path] = (cur.0 + di, cur.1 + dout)
-                }
-                for c in np.conns where !NetSampler.isLocal(c.remoteIP) {
-                    dests.append(NetEvent(date: now, path: path, ip: c.remoteIP, port: c.remotePort, proto: c.proto))
+            // observeScan has already queued the latest file sizes. Wait for that
+            // queue before freezing evidence, including bursts between UI refreshes.
+            let includeFiles = inspect != nil
+            let refresh = inspectorVisible && inspectorTab == .disk && tick % 5 == 1
+            if includeFiles || refresh || frame.disk != nil || needsWriteEvidence(frame.deltas, at: frame.date) {
+                files = await withCheckedContinuation { continuation in
+                    fs.snapshot(includeFiles: includeFiles) { continuation.resume(returning: $0) }
                 }
             }
-            self.lastNet = net.mapValues { ($0.name, $0.bytesIn, $0.bytesOut) }
-
-            let cpu = list.reduce(0) { $0 + $1.cpu } / Double(ProcessInfo.processInfo.activeProcessorCount)
-            let grants = self.tickCount % 30 == 1 ? Optional(TCC.grants()) : nil  // ~1 min
-            let mem = Sampler.memoryUsed()
-            let disk = sampleDisk ? Sampler.disk() : nil
-            DispatchQueue.main.async {
-                self.sampling = false
-                self.procs = list
-                self.enforceBlocks(list)
-                self.cpuTotal = cpu
-                self.memUsed = mem
-                self.writeRateTotal = rateTotal
-                self.openWrites = open
-                if let grants { self.tccGrants = grants }
-                self.net = net
-                self.netRateIn = netIn
-                self.netRateOut = netOut
-                if self.tickCount % 5 == 1 || inspect != nil { self.fs.snapshot { self.files = $0 } }  // ~10 s, or live while inspecting
-                self.account(deltas, at: now)
-                self.accountNet(netDeltas, dests, at: now)
-                if let disk { self.recordDisk(disk, at: now) }
-                if self.tickCount % 30 == 0 { self.saveState() }
-            }
+            publish(frame, tick: tick)
         }
     }
 
-    private func account(_ deltas: [String: UInt64], at now: Date) {
+    private func needsWriteEvidence(_ changes: [CounterChange], at now: Date) -> Bool {
+        let limit = UserDefaults.standard.double(forKey: Keys.writeAlertGB) * 1e9
+        guard limit > 0 else { return false }
+        // This is an upper bound. The alert calculation below applies the exact
+        // configured interval. Skip folder aggregation for quiet samples.
+        var incoming: [String: UInt64] = [:]
+        for c in changes { incoming[c.path, default: 0] += c.first }
+        return incoming.contains { path, bytes in
+            if let last = lastAlertAt["write:" + path], (0..<1800).contains(now.timeIntervalSince(last)) { return false }
+            let upper = windows[path]?.reduce(bytes) { $0 + $1.1 } ?? bytes
+            return Double(upper) >= limit
+        }
+    }
+
+    private func publish(_ frame: Reading, tick: Int) {
+        let now = frame.date
+        lastSampleAt = now
+        sampleStatus = frame.status
+        procs = frame.list
+        enforceBlocks(frame.list)
+        cpuTotal = frame.cpu
+        memUsed = frame.mem
+        writeRateTotal = frame.rateTotal
+        openWrites = frame.open
+        if tick % 30 == 1 { tccGrants = frame.grants }
+        networkAvailable = frame.networkAvailable
+        net = frame.net
+        netRateIn = frame.netIn
+        netRateOut = frame.netOut
+        history.record(frame.list, network: frame.net, networkAvailable: frame.networkAvailable, at: now)
+        if let disk = frame.disk { appendDisk(disk, at: now) }
+        account(changes: frame.deltas, at: now)
+        if frame.networkAvailable { accountNet(changes: frame.netDeltas, frame.dests, at: now) }
+        if let disk = frame.disk { recordDisk(disk, at: now) }
+        if tick % 30 == 0 { saveState() }
+    }
+
+    // MARK: Accounting and alert evidence
+
+    @Published var networkSince = Date()
+    @Published var mutes: [String: Date] = [:]
+    @Published var storageError: String?
+    @Published var inspectorTab: Tab = .live
+    @Published var selectedAlertID: UUID?
+    @Published var inspectorVisible = false
+    var diskTotalsSince: Date { totalsSince }
+    private var destinations = DestinationBook()
+    private let storage = DispatchQueue(label: "warden.storage", qos: .utility)
+    private var diskReset: Date?
+    private var networkReset: Date?
+    private var monitoringSince = Date()
+    private var accountingTime: Date?
+
+    /// Ordered, rolling windows cannot span a wall-clock rollback. Preserve
+    /// cumulative totals and saved incidents, then start a new alert interval.
+    private func advanceClock(to now: Date) {
+        defer { accountingTime = now }
+        guard let last = accountingTime, now < last else { return }
+        windows.removeAll()
+        upWindows.removeAll()
+        lastAlertAt.removeAll()
+        freeHistory.removeAll { $0.date > now }
+        monitoringSince = now
+        if let reset = diskReset, reset > now { diskReset = now }
+        if let reset = networkReset, reset > now { networkReset = now }
+        if totalsSince > now { totalsSince = now }
+        if networkSince > now { networkSince = now }
+    }
+
+    func account(_ deltas: [String: UInt64], at now: Date) {
+        account(changes: deltas.map { CounterChange(path: $0.key, start: now, first: $0.value) }, at: now)
+    }
+
+    func account(changes: [CounterChange], at now: Date) {
+        advanceClock(to: now)
         let d = UserDefaults.standard
-        let threshold = UInt64(d.double(forKey: Keys.writeAlertGB) * 1_073_741_824)
+        let threshold = d.double(forKey: Keys.writeAlertGB) * 1e9
         let window = d.double(forKey: Keys.writeWindowMin) * 60
+        let start = now.addingTimeInterval(-window)
+        var deltas: [String: UInt64] = [:]
+        for change in changes {
+            // A reset changes totals only. Keep the whole interval for alerts.
+            if change.countsTowardTotals(after: diskReset, at: now) {
+                totals[change.path, default: 0] += change.first
+            }
+            deltas[change.path, default: 0] += change.first
+        }
         for (path, bytes) in deltas {
-            totals[path, default: 0] += bytes
             windows[path, default: []].append((now, bytes))
         }
+        // Keep enough data for a ten-minute free-space incident even with shorter write alerts.
+        let cutoff = now.addingTimeInterval(-max(600, window))
         for (path, samples) in windows {
-            let kept = samples.filter { now.timeIntervalSince($0.0) <= window }
+            let kept = samples.drop(while: { $0.0 <= cutoff })
             if kept.isEmpty { windows[path] = nil; continue }
-            windows[path] = kept
-            let sum = kept.reduce(0) { $0 + $1.1 }
-            if threshold > 0, sum >= threshold, cooledDown("write:" + path, 30 * 60) {
-                let name = (path as NSString).lastPathComponent
-                raise("\(name) wrote \(Fmt.bytes(sum)) in \(Int(window / 60)) min",
-                      "\(path).\(whereWriting(path)) Total since \(totalsSince.formatted(date: .abbreviated, time: .shortened)): \(Fmt.bytes(totals[path] ?? 0))")
+            if kept.count != samples.count { windows[path] = Array(kept) }
+            guard threshold > 0, deltas[path] != nil else { continue }
+            let sum = kept.lazy.filter { $0.0 > start }.reduce(UInt64(0)) { $0 + $1.1 }
+            if Double(sum) >= threshold, cooledDown("write:" + path, 1800, at: now) {
+                let evidence = incident(.write, from: max(start, monitoringSince), to: now, subject: path)
+                raise("\((path as NSString).lastPathComponent) wrote \(Fmt.bytes(sum)) within \(Int(window / 60)) min",
+                      "\(path) · Physical writes across this executable’s processes.", incident: evidence)
             }
         }
     }
 
-    private func recordDisk(_ disk: Sampler.Disk, at now: Date) {
+    @discardableResult
+    func appendDisk(_ disk: Sampler.Disk, at now: Date) -> Bool {
+        guard disk.total > 0, disk.free >= 0 else { return false }
+        advanceClock(to: now)
+        if let last = freeHistory.last, last.date == now {
+            if last.free == disk.free && self.disk.total == disk.total { return true }
+            freeHistory.removeLast()
+        }
         self.disk = disk
         freeHistory.append(FreeSample(date: now, free: disk.free))
-        freeHistory.removeAll { now.timeIntervalSince($0.date) > 24 * 3600 }
+        freeHistory.removeAll { now.timeIntervalSince($0.date) > 86400 || $0.date > now }
+        return true
+    }
+
+    func recordDisk(_ disk: Sampler.Disk, at now: Date) {
+        guard appendDisk(disk, at: now) else { return }
         let d = UserDefaults.standard
         let dropGB = d.double(forKey: Keys.dropAlertGB)
-        if dropGB > 0, let old = freeHistory.first(where: { now.timeIntervalSince($0.date) <= 600 }) {
+        let start = max(monitoringSince, now.addingTimeInterval(-600))
+        // Anchor evidence at the most recent peak, even if an earlier reading was lower.
+        if dropGB > 0, let old = freeHistory.reversed().prefix(while: { $0.date >= start }).max(by: { $0.free < $1.free }) {
             let drop = old.free - disk.free
-            if Double(drop) >= dropGB * 1_073_741_824, cooledDown("drop", 15 * 60) {
-                let top = topWritersRecent().prefix(3).map { "\(($0.0 as NSString).lastPathComponent) \(Fmt.bytes($0.1))" }
-                raise("Free space dropped \(Fmt.bytes(drop)) in 10 min",
-                      "Now \(Fmt.bytes(disk.free)) free." + (top.isEmpty ? "" : " Top writers: " + top.joined(separator: ", ")))
+            if Double(drop) >= dropGB * 1e9, cooledDown("drop", 900, at: now) {
+                let evidence = incident(.drop, from: old.date, to: now)
+                let top = evidence.contributors.prefix(3).map { "\(($0.path as NSString).lastPathComponent) \(Fmt.bytes($0.bytes))" }
+                raise("Free space dropped \(Fmt.bytes(drop)) within 10 min",
+                      "Now \(Fmt.bytes(disk.free)) free." + (top.isEmpty ? "" : " Recent writes by " + top.joined(separator: ", ")),
+                      incident: evidence)
             }
         }
         let lowGB = d.double(forKey: Keys.lowFreeGB)
-        if lowGB > 0, Double(disk.free) < lowGB * 1_073_741_824, cooledDown("low", 3600) {
-            raise("Disk almost full", "Only \(Fmt.bytes(disk.free)) free.")
+        if lowGB > 0, Double(disk.free) < lowGB * 1e9, cooledDown("low", 3600, at: now) {
+            raise("Disk almost full", "Only \(Fmt.bytes(disk.free)) free.", incident: incident(.low, from: start, to: now))
         }
     }
 
-    /// Best guess at where a process is writing, for alert text.
-    private func whereWriting(_ exe: String) -> String {
-        let pids = procs.filter { $0.path == exe }.map(\.pid)
-        if let t = pids.compactMap({ files.byPid[$0]?.first }).max(by: { $0.bytes < $1.bytes }), t.bytes > 0 {
-            return " Mostly into \(Fmt.path(t.path)) (+\(Fmt.bytes(t.bytes)))."
-        }
-        if let f = pids.flatMap({ openWrites[$0] ?? [] }).max(by: { $0.size < $1.size }) {
-            return " Writing \(Fmt.path(f.path)) (\(Fmt.bytes(f.size)))."
-        }
-        return ""
+    func accountNet(_ deltas: [String: (UInt64, UInt64)], _ dests: [NetEvent], at now: Date) {
+        accountNet(changes: deltas.map { CounterChange(path: $0.key, start: now, first: $0.value.0, second: $0.value.1) },
+                   dests, at: now)
     }
 
-    private func accountNet(_ deltas: [String: (UInt64, UInt64)], _ dests: [NetEvent], at now: Date) {
+    func accountNet(changes: [CounterChange], _ dests: [NetEvent], at now: Date) {
+        advanceClock(to: now)
         let d = UserDefaults.standard
-        let threshold = UInt64(d.double(forKey: Keys.uploadAlertGB) * 1_073_741_824)
+        let threshold = d.double(forKey: Keys.uploadAlertGB) * 1e9
         let window = d.double(forKey: Keys.writeWindowMin) * 60
-        for (path, (i, o)) in deltas {
-            netTotals[path, default: NetTotal()].bytesIn += i
-            netTotals[path, default: NetTotal()].bytesOut += o
-            if o > 0 { upWindows[path, default: []].append((now, o)) }
+        let start = now.addingTimeInterval(-window)
+        var uploads: [String: UInt64] = [:]
+        for change in changes {
+            if change.countsTowardTotals(after: networkReset, at: now) {
+                netTotals[change.path, default: NetTotal()].bytesIn += change.first
+                netTotals[change.path, default: NetTotal()].bytesOut += change.second
+            }
+            if change.second > 0 { uploads[change.path, default: 0] += change.second }
+        }
+        for (path, bytes) in uploads {
+            upWindows[path, default: []].append((now, bytes))
         }
         for (path, samples) in upWindows {
-            let kept = samples.filter { now.timeIntervalSince($0.0) <= window }
+            let kept = samples.drop(while: { $0.0 <= start })
             if kept.isEmpty { upWindows[path] = nil; continue }
-            upWindows[path] = kept
-            let sum = kept.reduce(0) { $0 + $1.1 }
-            if threshold > 0, sum >= threshold, cooledDown("up:" + path, 30 * 60) {
-                raise("\((path as NSString).lastPathComponent) uploaded \(Fmt.bytes(sum)) in \(Int(window / 60)) min", path)
+            if kept.count != samples.count { upWindows[path] = Array(kept) }
+            guard threshold > 0, uploads[path] != nil else { continue }
+            let sum = kept.reduce(UInt64(0)) { $0 + $1.1 }
+            if Double(sum) >= threshold, cooledDown("up:" + path, 1800, at: now) {
+                raise("\((path as NSString).lastPathComponent) uploaded \(Fmt.bytes(sum)) within \(Int(window / 60)) min",
+                      path, incident: incident(.upload, from: max(start, monitoringSince), to: now, subject: path))
             }
         }
-        // First run ever: learn what's already talking instead of flooding the log.
-        let seeding = !netSeeded && knownDests.isEmpty
+        let seeding = !netSeeded && destinations.isEmpty
         netSeeded = true
         let notify = d.bool(forKey: Keys.notifyNewDest)
         let resolve = d.bool(forKey: Keys.resolveHosts)
         for e in dests {
             if resolve { HostResolver.shared.request(e.ip) }
-            guard knownDests[e.path, default: []].insert(e.ip).inserted, !seeding else { continue }
-            if knownDests[e.path]!.count > 2000 { knownDests[e.path] = [e.ip] }
+            guard destinations.insert(e.path, e.ip, at: now), !seeding else { continue }
             newDests.insert(e, at: 0)
-            if notify, cooledDown("dest:" + e.path, 60) {
-                raise("\((e.path as NSString).lastPathComponent) → \(HostResolver.shared.name(e.ip) ?? e.ip)",
-                      "New destination \(e.ip):\(e.port) (\(e.proto)). \(e.path)")
+            if notify, cooledDown("dest:" + e.path, 60, at: now) {
+                let host = resolve ? (HostResolver.shared.name(e.ip) ?? e.ip) : e.ip
+                raise("\((e.path as NSString).lastPathComponent) → \(host)",
+                      "New destination \(e.ip):\(e.port) (\(e.proto)). \(e.path)",
+                      incident: incident(.destination, from: now, to: now, subject: e.path))
             }
         }
         if newDests.count > 500 { newDests.removeLast(newDests.count - 500) }
     }
 
-    // MARK: stop autostart / block
-
-    /// Switches off the launchd jobs behind `p`'s app (and its login item), kills it now, and
-    /// remembers it so it can be undone. With `killOnSight`, it's also killed whenever it reappears.
-    func stopAutostart(_ p: Proc, killOnSight: Bool) {
-        var entry = BlockEntry(rule: WLEntry.from(p), killOnSight: killOnSight)
-        let targets = procs.filter { entry.matches($0) && !Killer.isSystem($0) && !Killer.matches($0, whitelist) }
-        let jobs = Launchd.jobs()
-        var t = Set(targets.compactMap { jobs[$0.pid] })
-        if let id = p.bundleID, Launchd.validLabel(id) { t.insert("gui/\(getuid())/\(id)") }  // the app's own login item
-        entry.jobs = t.sorted()
-        if let err = Launchd.disable(entry.jobs) {
-            raise("Couldn't switch off all of \(entry.rule.label)'s launch jobs", err, notify: false)
-        }
-        if let i = blocklist.firstIndex(where: { $0.id == entry.id }) {
-            entry.jobs = Array(Set(entry.jobs + blocklist[i].jobs)).sorted()
-            entry.killOnSight = entry.killOnSight || blocklist[i].killOnSight
-            blocklist[i] = entry
-        } else {
-            blocklist.append(entry)
-        }
-        // bootout already stopped the jobs; kill whatever is still the same process instance.
-        let now = Sampler.identities(targets.map(\.pid))
-        let alive = targets.filter { t in now[t.pid].map { $0.start == t.start && $0.path == t.path } ?? false }
-        if !alive.isEmpty { Killer.kill(alive, force: true) }
-    }
-
-    func undoBlock(_ e: BlockEntry) {
-        blocklist.removeAll { $0.id == e.id }
-        if let err = Launchd.enable(e.jobs) { raise("Couldn't re-enable \(e.rule.label)", err, notify: false) }
-    }
-
-    /// Kill-on-sight, plus switching off any new launchd job found behind a blocked process.
-    private func enforceBlocks(_ procs: [Proc]) {
-        let hits = Killer.blocked(procs, blocklist, whitelist: whitelist)
-        guard !hits.isEmpty else { return }
-        let me = getuid()
-        let own = hits.filter { $0.uid == me }
-        // Find their launchd jobs before killing, while the pids still map to them.
-        let jobs = Launchd.jobs()
-        for p in own {
-            guard let job = jobs[p.pid], job.hasPrefix("gui/"),
-                  let i = blocklist.firstIndex(where: { $0.killOnSight && $0.matches(p) }), !blocklist[i].jobs.contains(job) else { continue }
-            Launchd.disable([job])
-            blocklist[i].jobs.append(job)
-        }
-        if !own.isEmpty { Killer.kill(own, force: true) }
-        for p in hits where cooledDown("block:" + p.path, 600) {
-            raise(p.uid == me ? "Stopped blocked \(p.displayName)" : "Blocked \(p.displayName) is running as root",
-                  p.uid == me ? p.path : "Warden won't ask for your password in the background; use Block on it again. \(p.path)",
-                  notify: false)
-        }
-    }
-
-    func topWritersRecent() -> [(String, UInt64)] {
-        windows.map { ($0.key, $0.value.reduce(0) { $0 + $1.1 }) }.sorted { $0.1 > $1.1 }
-    }
-
     // MARK: alerts
 
-    private func cooledDown(_ key: String, _ secs: TimeInterval) -> Bool {
-        if let t = lastAlertAt[key], Date().timeIntervalSince(t) < secs { return false }
-        lastAlertAt[key] = Date()
+    func acknowledge(_ ids: [UUID]) {
+        guard !unread.isDisjoint(with: ids) else { return }
+        unread.subtract(ids)
+        saveState()
+    }
+
+    private func cooledDown(_ key: String, _ secs: TimeInterval, at now: Date) -> Bool {
+        if let t = lastAlertAt[key], now.timeIntervalSince(t) < secs { return false }
+        lastAlertAt[key] = now
         return true
     }
 
-    func raise(_ title: String, _ body: String, notify: Bool = true) {
-        // Titles and bodies embed process names/paths, which may contain control characters.
+    func raise(_ title: String, _ body: String, notify: Bool = true, incident: Incident? = nil) {
         let title = Fmt.clean(title), body = Fmt.clean(body)
-        let a = WardenAlert(date: Date(), title: title, body: body)
+        let a = WardenAlert(date: incident?.end ?? Date(), title: title, body: body, incident: incident)
         alerts.insert(a, at: 0)
-        if alerts.count > 300 { alerts.removeLast(alerts.count - 300) }
-        unseen += 1
-        log("\(a.date.ISO8601Format())  \(title) — \(body)")
-        guard notify else { return }
-        let c = UNMutableNotificationContent()
-        c.title = "Warden: " + title
-        c.body = body
-        c.sound = .default
-        UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: a.id.uuidString, content: c, trigger: nil)) { err in
-            guard err != nil else { return }
-            let esc = { (s: String) in s.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"") }
-            Sampler.run("/usr/bin/osascript", ["-e", "display notification \"\(esc(body))\" with title \"Warden: \(esc(title))\""])
+        unread.insert(a.id)
+        if alerts.count > 300 {
+            unread.subtract(alerts.dropFirst(300).map(\.id))
+            alerts.removeLast(alerts.count - 300)
         }
+        guard !preview else { return }
+        let url = logURL
+        storage.async { Self.log("\(a.date.ISO8601Format())  \(title) — \(body)", to: url) }
+        saveState()
+        guard notify else { return }
+        if let kind = incident?.kind, muted(kind) { return }
+        let c = UNMutableNotificationContent()
+        let redact = UserDefaults.standard.bool(forKey: "redactNotifications")
+        c.title = redact ? "Warden · " + (incident?.kind.rawValue ?? "Alert") : "Warden · " + title
+        c.body = redact ? "Open Warden to inspect this alert." : body
+        c.sound = .default
+        UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: a.id.uuidString, content: c, trigger: nil))
     }
 
-    private func log(_ line: String) {
+    func muted(_ kind: Incident.Kind) -> Bool { (mutes[kind.rawValue] ?? .distantPast) > Date() }
+
+    func mute(_ kind: Incident.Kind, seconds: TimeInterval?) {
+        mutes[kind.rawValue] = seconds.map { Date().addingTimeInterval($0) }
+        saveState()
+    }
+
+    nonisolated private static func log(_ line: String, to logURL: URL) {
         let size = (try? logURL.resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? 0
-        if size > 5 << 20 {  // keep one old generation
+        if size > 5 << 20 {
             let old = logURL.appendingPathExtension("1")
             try? FileManager.default.removeItem(at: old)
             try? FileManager.default.moveItem(at: logURL, to: old)
         }
         let data = Data((line + "\n").utf8)
         if let h = try? FileHandle(forWritingTo: logURL) {
-            h.seekToEndOfFile(); h.write(data); try? h.close()
+            defer { try? h.close() }
+            do { try h.seekToEnd(); try h.write(contentsOf: data) } catch { return }
         } else {
             try? data.write(to: logURL)
         }
     }
 
-    // MARK: enforce mode
-
-    private func observeLaunches() {
-        NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didLaunchApplicationNotification,
-                                                          object: nil, queue: .main) { [weak self] n in
-            guard let self, UserDefaults.standard.bool(forKey: Keys.enforce),
-                  let app = n.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication else { return }
-            // Same rule as Purge (system / whitelist / whitelisted ancestor), on a fresh process list.
-            let wl = self.whitelist, gui = Killer.guiAppPids(), pid = app.processIdentifier
-            self.q.async {
-                // Verify this one app right away, so it can't slip through while "verifying".
-                if let b = app.bundleURL?.path { _ = Sampler.bundleInfo(b) }
-                guard let c = Killer.candidates(Sampler.processes(), whitelist: wl, guiApps: gui)
-                    .first(where: { $0.proc.pid == pid }) else { return }
-                DispatchQueue.main.async {
-                    app.terminate()
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 3) { if !app.isTerminated { app.forceTerminate() } }
-                    self.raise("Blocked \(app.localizedName ?? c.proc.name)", "Not whitelisted (enforce mode). \(c.proc.path)")
-                }
+    func clearLog() {
+        guard !preview else { return }
+        let url = logURL
+        storage.async {
+            for file in [url, url.appendingPathExtension("1")] where FileManager.default.fileExists(atPath: file.path) {
+                do { try FileManager.default.removeItem(at: file) }
+                catch { DispatchQueue.main.async { self.storageError = error.localizedDescription } }
             }
         }
     }
 
     // MARK: persistence
 
-    private struct Saved: Codable {
-        var totals: [String: UInt64]; var since: Date; var alerts: [WardenAlert]
-        var netTotals: [String: NetTotal]?; var knownDests: [String: [String]]?; var newDests: [NetEvent]?
+    struct Saved: Codable {
+        var totals: [String: UInt64]
+        var since: Date
+        var alerts: [WardenAlert]
+        var netTotals: [String: NetTotal]?
+        var knownDests: [String: [String]]? // 0.2
+        var newDests: [NetEvent]?
+        var destinations: DestinationBook?
+        var freeHistory: [FreeSample]?
+        var networkSince: Date?
+        var mutes: [String: Date]?
+        var unseen: Int?
+        var unread: Set<UUID>?
+        var version: Int?
     }
 
     private func loadState() {
-        guard let data = try? Data(contentsOf: supportDir.appendingPathComponent("state.json")),
-              let s = try? JSONDecoder().decode(Saved.self, from: data) else { return }
-        totals = s.totals
-        totalsSince = s.since
-        alerts = s.alerts
-        netTotals = s.netTotals ?? [:]
-        knownDests = (s.knownDests ?? [:]).mapValues(Set.init)
-        newDests = s.newDests ?? []
+        let url = supportDir.appendingPathComponent("state.json")
+        guard FileManager.default.fileExists(atPath: url.path) else { return }
+        do {
+            let s = try JSONDecoder().decode(Saved.self, from: Data(contentsOf: url))
+            restore(s)
+        } catch {
+            // Preserve an unreadable checkpoint instead of silently overwriting it.
+            storageError = "Could not read the previous history. " + error.localizedDescription
+            try? FileManager.default.moveItem(at: url, to: url.appendingPathExtension(UUID().uuidString))
+        }
     }
 
-    func saveState() {
-        if totals.count > 500 {  // paths churn (updaters, build outputs); keep the heavy hitters
+    func restore(_ s: Saved) {
+        totals = s.totals
+        totalsSince = s.since
+        networkSince = s.networkSince ?? s.since
+        alerts = Array(s.alerts.prefix(300))
+        netTotals = s.netTotals ?? [:]
+        destinations = s.destinations ?? DestinationBook(legacy: s.knownDests ?? [:])
+        newDests = s.newDests ?? []
+        mutes = (s.mutes ?? [:]).filter { $0.value > Date() }
+        let legacyUnread = alerts.prefix(max(0, s.unseen ?? 0)).map(\.id)
+        unread = (s.unread ?? Set(legacyUnread)).intersection(alerts.map(\.id))
+        freeHistory = (s.freeHistory ?? []).filter { (0...86400).contains(-$0.date.timeIntervalSinceNow) }
+    }
+
+    func checkpoint() -> Saved {
+        if totals.count > 500 {
             totals = Dictionary(uniqueKeysWithValues: totals.sorted { $0.value > $1.value }.prefix(500).map { ($0.key, $0.value) })
         }
         if netTotals.count > 500 {
-            netTotals = Dictionary(uniqueKeysWithValues: netTotals.sorted { $0.value.bytesIn + $0.value.bytesOut > $1.value.bytesIn + $1.value.bytesOut }.prefix(500).map { ($0.key, $0.value) })
+            let ranked = netTotals.sorted { $0.value.bytesIn + $0.value.bytesOut > $1.value.bytesIn + $1.value.bytesOut }
+            netTotals = Dictionary(uniqueKeysWithValues: ranked.prefix(500).map { ($0.key, $0.value) })
         }
-        let s = Saved(totals: totals, since: totalsSince, alerts: Array(alerts.prefix(300)),
-                      netTotals: netTotals, knownDests: knownDests.mapValues(Array.init), newDests: Array(newDests.prefix(500)))
-        if let data = try? JSONEncoder().encode(s) {
-            try? data.write(to: supportDir.appendingPathComponent("state.json"), options: .atomic)
+        return Saved(totals: totals, since: totalsSince, alerts: alerts, netTotals: netTotals,
+                     newDests: newDests, destinations: destinations, freeHistory: freeHistory,
+                     networkSince: networkSince, mutes: mutes, unseen: unseen, unread: unread, version: 3)
+    }
+
+    private var savePending = false
+
+    func saveState(flush: Bool = false) {
+        guard !preview else { return }
+        if flush {
+            savePending = false
+            enqueueSave()
+            storage.sync {}
+            return
+        }
+        // A single sample may raise several alerts. Write only the latest state.
+        guard !savePending else { return }
+        savePending = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in
+            guard let self, self.savePending else { return }
+            self.savePending = false
+            self.enqueueSave()
         }
     }
 
-    func resetTotals() {
+    private func enqueueSave() {
+        let snapshot = checkpoint()
+        let url = supportDir.appendingPathComponent("state.json")
+        storage.async {
+            do {
+                try JSONEncoder().encode(snapshot).write(to: url, options: .atomic)
+            } catch {
+                DispatchQueue.main.async { self.storageError = "Couldn’t save history. " + error.localizedDescription }
+            }
+        }
+    }
+
+    func resetDiskTotals() {
         totals = [:]
-        netTotals = [:]
         totalsSince = Date()
+        diskReset = totalsSince
+        saveState()
+    }
+
+    func resetNetworkTotals() {
+        netTotals = [:]
+        networkSince = Date()
+        networkReset = networkSince
+        saveState()
+    }
+
+    func clearAlerts() {
+        selectedAlertID = nil
+        alertSearch = ""
+        alerts = []
+        unread.removeAll()
+        saveState()
+    }
+
+    func forgetDestinations() {
+        destinations = DestinationBook()
+        netSeeded = false
+        newDests = []
         saveState()
     }
 }

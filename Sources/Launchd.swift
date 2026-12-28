@@ -1,8 +1,7 @@
 import Foundation
 
-/// launchd jobs behind running processes, and switching them off for good.
-/// `launchctl disable` is stored by launchd and survives reboots and the app re-registering
-/// its agent; `bootout` stops the job now.
+/// Discover running services and change their persistent launch state. This is
+/// separate from quitting a process, which always goes through Killer.
 enum Launchd {
     /// Labels are reverse-DNS names; anything else never reaches a shell.
     static func validLabel(_ l: String) -> Bool {
@@ -10,10 +9,26 @@ enum Launchd {
     }
 
     /// pid -> service target ("gui/501/label" or "system/label") for running jobs.
-    static func jobs() -> [Int32: String] {
-        var res = parseList(Sampler.run("/bin/launchctl", ["list"]), domain: "gui/\(getuid())")
-        for (pid, t) in parsePrintSystem(Sampler.run("/bin/launchctl", ["print", "system"])) where res[pid] == nil { res[pid] = t }
-        return res
+    static func jobs() -> [Int32: String] { discover().jobs }
+
+    static func discover(includeSystem: Bool = true) -> (jobs: [Int32: String], warnings: [String]) {
+        var jobs: [Int32: String] = [:]
+        var warnings: [String] = []
+        let user = Sampler.runCommand("/bin/launchctl", ["list"])
+        if user.succeeded, user.output.hasPrefix("PID\tStatus\tLabel") {
+            jobs = parseList(user.output, domain: "gui/\(getuid())")
+        } else {
+            warnings.append("Couldn’t read user launch jobs.")
+        }
+        if includeSystem {
+            let system = Sampler.runCommand("/bin/launchctl", ["print", "system"])
+            if system.succeeded, system.output.contains("services = {") {
+                for (pid, t) in parsePrintSystem(system.output) where jobs[pid] == nil { jobs[pid] = t }
+            } else {
+                warnings.append("Couldn’t read system launch jobs.")
+            }
+        }
+        return (jobs, warnings)
     }
 
     /// `launchctl list`: "PID\tStatus\tLabel". "application.*" are per-launch app instances, not jobs.
@@ -44,55 +59,184 @@ enum Launchd {
         return res
     }
 
-    /// Disable + stop. User jobs directly; system jobs through one admin prompt.
-    @discardableResult
-    static func disable(_ targets: [String]) -> String? {
-        let (user, system) = split(targets)
-        for t in user {
-            Sampler.run("/bin/launchctl", ["disable", t])
-            Sampler.run("/bin/launchctl", ["bootout", t])
-        }
-        guard !system.isEmpty else { return nil }
-        return Killer.runAsAdmin(system.map { "/bin/launchctl disable \($0); /bin/launchctl bootout \($0)" }.joined(separator: "; ") + "; true")
+    enum State { case enabled, disabled, inherited, unknown }
+
+    static func domain(_ target: String) -> String? {
+        let parts = target.split(separator: "/", omittingEmptySubsequences: false)
+        guard let label = parts.last, validLabel(String(label)) else { return nil }
+        let domain = parts.dropLast().joined(separator: "/")
+        return domain == "system" || domain == "gui/\(getuid())" ? domain : nil
     }
 
-    /// Re-enable. The job loads again at next login, or when its app registers it.
-    @discardableResult
-    static func enable(_ targets: [String]) -> String? {
-        let (user, system) = split(targets)
-        for t in user { Sampler.run("/bin/launchctl", ["enable", t]) }
-        guard !system.isEmpty else { return nil }
-        return Killer.runAsAdmin(system.map { "/bin/launchctl enable \($0)" }.joined(separator: "; ") + "; true")
+    /// Missing from a complete override list means launchd uses its default. This is
+    /// a possible initial state, but it doesn't prove an enable command succeeded.
+    static func parseState(_ output: String, label: String) -> State {
+        let lines = output.split(whereSeparator: \.isNewline).map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty }
+        guard lines.first == "disabled services = {", lines.last == "}" else { return .unknown }
+        var state = State.inherited
+        for line in lines.dropFirst().dropLast() {
+            guard let separator = line.range(of: "=>", options: .backwards) else { return .unknown }
+            let name = line[..<separator.lowerBound].trimmingCharacters(in: .whitespaces)
+            guard name.hasPrefix("\""), name.hasSuffix("\"") else { return .unknown }
+            guard name == "\"\(label)\"" else { continue }
+            guard state == .inherited else { return .unknown }
+            switch line[separator.upperBound...].trimmingCharacters(in: .whitespaces) {
+            case "disabled", "true": state = .disabled
+            case "enabled", "false": state = .enabled
+            default: return .unknown
+            }
+        }
+        return state
     }
 
-    private static func split(_ targets: [String]) -> ([String], [String]) {
-        let ok = targets.filter { t in
-            let parts = t.split(separator: "/")
-            return parts.count >= 2 && validLabel(String(parts.last!)) && parts.dropLast().allSatisfy { validLabel(String($0)) }
+    static func states(_ targets: [String]) -> [String: State] {
+        var result: [String: State] = [:]
+        for domain in Set(targets.compactMap(domain)) {
+            let read = Sampler.runCommand("/bin/launchctl", ["print-disabled", domain])
+            for t in targets where Self.domain(t) == domain {
+                if read.succeeded, let label = t.split(separator: "/").last {
+                    result[t] = parseState(read.output, label: String(label))
+                }
+            }
         }
-        return (ok.filter { $0.hasPrefix("gui/") }, ok.filter { $0.hasPrefix("system/") })
+        return result
+    }
+
+    /// Only previously enabled jobs are ours to restore. Never change a job on an
+    /// unreadable domain or make a guessed target from the application's bundle ID.
+    struct Plan {
+        let change: [String]
+        let alreadyDisabled: [String]
+        let unavailable: [String]
+
+        init(_ targets: [String], before: [String: State]) {
+            let targets = Set(targets).sorted()
+            change = targets.filter { before[$0] == .enabled || before[$0] == .inherited }
+            alreadyDisabled = targets.filter { before[$0] == .disabled }
+            unavailable = targets.filter { before[$0, default: .unknown] == .unknown }
+        }
+    }
+
+    struct Result {
+        var states: [String: State] = [:]
+        var errors: [String] = []
+        var message: String? { errors.isEmpty ? nil : errors.joined(separator: " · ") }
+    }
+
+    /// The app may have exited after saving the recovery record but before
+    /// disabling anything. Never create an override when none needs undoing.
+    static func restore(_ targets: [String]) -> Result {
+        let before = states(targets)
+        let toEnable = targets.filter { before[$0] == .disabled }
+        var result = change(toEnable, disable: false)
+        for target in targets {
+            switch before[target, default: .unknown] {
+            case .enabled, .inherited:
+                // There was no disabled override to restore in the first place.
+                result.states[target] = .enabled
+            case .unknown:
+                result.errors.append("Couldn’t read startup state for \(target)")
+            case .disabled: break // leave the verified result or failure intact
+            }
+        }
+        return result
+    }
+
+    /// Run on the rule worker. AppKit handles any explicit admin request on main.
+    /// Verify each service separately even after a partial or cancelled admin batch.
+    static func change(_ targets: [String], disable: Bool) -> Result {
+        var result = Result()
+        guard !targets.isEmpty else { return result }
+        let operation = disable ? "disable" : "enable"
+        var system: [String] = []
+        for t in targets {
+            guard let domain = domain(t) else { result.errors.append("Invalid service target"); continue }
+            if domain == "system" {
+                system.append("/bin/launchctl \(operation) \(t) || failed=1")
+            } else if !Sampler.runCommand("/bin/launchctl", [operation, t]).succeeded {
+                result.errors.append("Could not \(operation) \(t)")
+            }
+        }
+        if !system.isEmpty {
+            let command = "failed=0; " + system.joined(separator: "; ") + "; exit $failed"
+            let error = Thread.isMainThread ? Killer.runAsAdmin(command)
+                : DispatchQueue.main.sync { Killer.runAsAdmin(command) }
+            if let error { result.errors.append(error) }
+        }
+        result.states = states(targets)
+        for t in targets where result.states[t] != (disable ? .disabled : .enabled) {
+            result.errors.append("Could not verify \(t)")
+        }
+        return result
     }
 }
 
-/// A process the user never wants running: its launchd jobs are disabled, and Warden kills it
-/// whenever it shows up anyway.
 struct BlockEntry: Codable, Hashable, Identifiable {
     var rule: WLEntry
-    var jobs: [String] = []      // service targets Warden disabled for this entry
-    var killOnSight = false      // false = only autostart stopped; you can still open it yourself
+    var jobs: [String] = []
+    // Keep the old coding key for existing rules. A block now requests a graceful quit.
+    var killOnSight = false
+    var recovery: String?
+    var recordedPriorState: Bool?
     var id: String { rule.id }
 
-    /// Apps match by bundle ID alone: a look-alike claiming that ID is fine to kill too.
     func matches(_ p: Proc) -> Bool {
         rule.kind == .app ? p.bundleID == rule.value : rule.matches(p)
     }
 
-    static let storeKey = "blocklist.v1"
-    static func load() -> [BlockEntry] {
-        guard let d = UserDefaults.standard.data(forKey: storeKey) else { return [] }
-        return (try? JSONDecoder().decode([BlockEntry].self, from: d)) ?? []
+    /// Remove only verified restores. Partial failure leaves a retryable record
+    /// with automatic quitting off, including after relaunch.
+    func afterRestore(_ result: Launchd.Result) -> BlockEntry? {
+        var pending = self
+        pending.killOnSight = false
+        pending.jobs.removeAll { result.states[$0] == .enabled }
+        guard !pending.jobs.isEmpty else { return nil }
+        pending.recovery = result.message ?? "Restoration incomplete"
+        return pending
     }
-    static func save(_ l: [BlockEntry]) {
-        if let d = try? JSONEncoder().encode(l) { UserDefaults.standard.set(d, forKey: storeKey) }
+
+    private static let storeKey = "blocklist.v1"
+    private static var url: URL {
+        let id = Bundle.main.bundleIdentifier ?? "local.warden.app"
+        return FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent(id == "local.warden.app" ? "Warden" : id, isDirectory: true)
+            .appendingPathComponent("rules.json")
+    }
+
+    private static func read() throws -> [BlockEntry] {
+        let data: Data
+        do {
+            data = try Data(contentsOf: url)
+        } catch let error as CocoaError where error.code == .fileReadNoSuchFile {
+            guard let legacy = UserDefaults.standard.data(forKey: storeKey) else { return [] }
+            data = legacy
+        }
+        return try JSONDecoder().decode([BlockEntry].self, from: data)
+    }
+
+    @MainActor static private(set) var loadWarning: String?
+
+    @MainActor static func load() -> [BlockEntry] {
+        do {
+            loadWarning = nil
+            return try read()
+        } catch {
+            loadWarning = "Couldn’t load startup and Block rules. Disabled jobs may still be affected. Check the recovery data and reopen Warden. " + error.localizedDescription
+            return []
+        }
+    }
+
+    /// Persist the recovery list synchronously *before* changing a launch job.
+    @MainActor static func save(_ entries: [BlockEntry], replacing previous: [BlockEntry]) throws {
+        let file = url
+        // A stale or unreadable recovery record must never be replaced with an empty list.
+        guard try read() == previous, loadWarning == nil else {
+            throw CocoaError(.fileWriteUnknown, userInfo: [NSLocalizedDescriptionKey:
+                "The recovery data changed. Reopen Warden to load the latest rules."])
+        }
+        try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try JSONEncoder().encode(entries).write(to: file, options: .atomic)
+        UserDefaults.standard.removeObject(forKey: storeKey)
     }
 }

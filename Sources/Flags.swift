@@ -73,10 +73,10 @@ enum Flags {
             f.append(Flag(kind: .bloat, label: "Updater",
                           why: "Background updater. Usually safe to quit; the app restarts it when needed."))
         }
-        if let s = started(p), Date().timeIntervalSince(s) > idleAfter, p.cpu < 0.1, p.writeRate == 0,
-           (n?.conns.isEmpty ?? true) {
-            f.append(Flag(kind: .bloat, label: "Idle since \(s.formatted(date: .abbreviated, time: .omitted))",
-                          why: "Running for days without using CPU, disk or network right now."))
+        if let s = started(p), Date().timeIntervalSince(s) > idleAfter, p.cpu < 0.1,
+           p.written != nil, p.writeRate == 0, let n, n.conns.isEmpty, n.rateIn == 0, n.rateOut == 0 {
+            f.append(Flag(kind: .bloat, label: "Quiet now",
+                          why: "Started \(s.formatted(date: .abbreviated, time: .omitted)). Low CPU and no measured writes or traffic in the latest sample."))
         }
 
         // permissions

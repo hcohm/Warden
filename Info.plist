@@ -11,6 +11,6 @@
   <key>CFBundleVersion</key><string>4</string>
   <key>LSMinimumSystemVersion</key><string>14.0</string>
   <key>LSUIElement</key><true/>
-  <key>NSAppleEventsUsageDescription</key><string>Warden asks for your admin password to stop root processes.</string>
+  <key>NSAppleEventsUsageDescription</key><string>Warden may request administrator approval when you change system startup jobs or stop processes owned by other users.</string>
 </dict>
 </plist>

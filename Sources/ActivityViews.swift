@@ -1,232 +1,282 @@
 import SwiftUI
 import AppKit
+import Charts
 
-private func host(_ ip: String) -> String {
+@MainActor private func host(_ ip: String) -> String {
     guard UserDefaults.standard.bool(forKey: Keys.resolveHosts) else { return ip }
     if let n = HostResolver.shared.name(ip) { return n }
-    HostResolver.shared.request(ip)  // deduplicated; shows up on the next refresh
+    HostResolver.shared.request(ip)
     return ip
 }
 
-private func reveal(_ path: String) {
-    NSWorkspace.shared.selectFile(path, inFileViewerRootedAtPath: "")
+private enum NetSort: String, CaseIterable {
+    case now = "Activity", total = "Since reset", destinations = "Destinations"
 }
-
-struct SectionTitle: View {
-    let text: String
-    var body: some View { Text(text).font(.subheadline.bold()).padding(.top, 6) }
-}
-
-// MARK: Disk tab: where writes land
-
-struct WriteLandingView: View {
-    @EnvironmentObject var mon: Monitor
-
-    func names(_ pids: Set<Int32>) -> String {
-        let n = Set(pids.compactMap { pid in mon.procs.first { $0.pid == pid }?.displayName })
-        return n.isEmpty ? "unattributed" : n.sorted().joined(separator: ", ")
-    }
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Text("Where writes are landing (last 10 min)").font(.subheadline.bold())
-            let top = mon.files.folders.filter { $0.bytes > 0 }.prefix(8)
-            if top.isEmpty { Text("Nothing notable yet.").font(.caption).foregroundStyle(.secondary) }
-            ForEach(Array(top)) { f in
-                HStack {
-                    VStack(alignment: .leading, spacing: 0) {
-                        Text(Fmt.path(f.folder)).lineLimit(1).truncationMode(.head).help(f.folder)
-                        Text(names(f.pids) + (f.events > 0 ? " · \(f.events) events" : "")).font(.caption2).foregroundStyle(.secondary).lineLimit(1)
-                    }
-                    Spacer()
-                    Text("+" + Fmt.bytes(f.bytes)).monospacedDigit()
-                    Button { reveal(f.folder) } label: { Image(systemName: "magnifyingglass") }
-                        .buttonStyle(.borderless).help("Reveal in Finder")
-                }
-                .font(.callout)
-            }
-            Text("Growth per folder, from macOS file events plus the files your processes hold open. Writes by root processes show where they land, but not who wrote them.")
-                .font(.caption2).foregroundStyle(.secondary)
-        }
-    }
-}
-
-// MARK: Network tab
-
-enum NetSort: String, CaseIterable { case now = "Now", total = "Since reset" }
 
 struct NetView: View {
     @EnvironmentObject var mon: Monitor
-    @AppStorage("netSort") private var sort: NetSort = .now
+    @EnvironmentObject var filters: InspectorFilters
+    @AppStorage("networkPage") private var sort: NetSort = .now
 
-    func proc(_ pid: Int32) -> Proc? { mon.procs.first { $0.pid == pid } }
+    func matches(_ parts: String...) -> Bool {
+        filters.netQuery.isEmpty || parts.contains { $0.localizedCaseInsensitiveContains(filters.netQuery) }
+    }
 
     var body: some View {
-        VStack(spacing: 6) {
-            HStack {
-                Label(Fmt.rate(mon.netRateIn), systemImage: "arrow.down").foregroundStyle(.blue)
-                Label(Fmt.rate(mon.netRateOut), systemImage: "arrow.up").foregroundStyle(.orange)
+        VStack(spacing: 12) {
+            HStack(spacing: 18) {
+                Stat(label: "Download", value: mon.networkAvailable ? Fmt.speed(mon.netRateIn) : "Unavailable", hot: false)
+                Stat(label: "Upload", value: mon.networkAvailable ? Fmt.speed(mon.netRateOut) : "Unavailable", hot: false)
                 Spacer()
-                Picker("", selection: $sort) { ForEach(NetSort.allCases, id: \.self) { Text($0.rawValue).tag($0) } }
-                    .pickerStyle(.segmented).labelsHidden().frame(width: 170)
+                Picker("Traffic", selection: $sort) {
+                    ForEach(NetSort.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+                }.pickerStyle(.segmented).labelsHidden().frame(width: 350)
             }
-            .font(.callout.monospacedDigit())
-            List {
-                Section(sort == .now ? "Apps with open connections" : "Traffic since \(mon.totalsSince.formatted(date: .abbreviated, time: .shortened))") {
-                    if sort == .now {
-                        let rows = mon.net.values.filter { !$0.conns.isEmpty || $0.rateIn + $0.rateOut >= 1024 }
-                            .sorted { ($0.rateIn + $0.rateOut, $0.conns.count) > ($1.rateIn + $1.rateOut, $1.conns.count) }
-                        ForEach(rows.prefix(60), id: \.pid) { n in
-                            let p = proc(n.pid)
-                            HStack(spacing: 6) {
-                                AppIcon(path: p?.bundlePath ?? p?.path ?? "")
-                                VStack(alignment: .leading, spacing: 0) {
-                                    Text(p?.displayName ?? n.name).lineLimit(1)
-                                    Text("\(n.conns.count) connection\(n.conns.count == 1 ? "" : "s")"
-                                         + (n.conns.first.map { " · " + host($0.remoteIP) } ?? ""))
-                                        .font(.caption2).foregroundStyle(.secondary).lineLimit(1)
-                                }
-                                Spacer()
-                                Text("↓ " + Fmt.rate(n.rateIn)).frame(width: 85, alignment: .trailing)
-                                Text("↑ " + Fmt.rate(n.rateOut)).frame(width: 85, alignment: .trailing)
-                            }
-                            .font(.callout.monospacedDigit())
-                            .contentShape(Rectangle())
-                            .onTapGesture { mon.selectedPid = n.pid }
-                        }
-                    } else {
-                        let rows = mon.netTotals.sorted { $0.value.bytesIn + $0.value.bytesOut > $1.value.bytesIn + $1.value.bytesOut }
-                        ForEach(rows.prefix(60), id: \.key) { path, t in
-                            HStack(spacing: 6) {
-                                AppIcon(path: path)
-                                Text((path as NSString).lastPathComponent).lineLimit(1).help(path)
-                                Spacer()
-                                Text("↓ " + Fmt.bytes(t.bytesIn)).frame(width: 85, alignment: .trailing)
-                                Text("↑ " + Fmt.bytes(t.bytesOut)).frame(width: 85, alignment: .trailing)
-                            }
-                            .font(.callout.monospacedDigit())
-                        }
-                    }
-                }
-                Section("New destinations") {
-                    if mon.newDests.isEmpty {
-                        Text("Nothing new since Warden started learning.").font(.caption).foregroundStyle(.secondary)
-                    }
-                    ForEach(mon.newDests.prefix(40)) { e in
+            SearchBox(prompt: sort == .total ? "Filter by executable or path" : "Find an app, hostname, IP or port", query: $filters.netQuery)
+            switch sort {
+            case .now: activity
+            case .total: totals
+            case .destinations: destinations
+            }
+            Text("Monitoring only · Displayed rates include observed processes. New destinations exclude local addresses.")
+                .font(.caption).foregroundStyle(.secondary)
+        }.padding(18)
+    }
+
+    private var activity: some View {
+        let processes = mon.procs.filter { p in
+            guard let n = mon.net[p.pid], !n.conns.isEmpty || n.rateIn + n.rateOut > 0 else { return false }
+            return matches(p.path) || n.conns.contains { matches($0.remoteIP, $0.remotePort, host($0.remoteIP), $0.local) }
+        }
+        let groups = Dictionary(grouping: processes, by: \.appKey).map { path, members in
+            NetworkGroup(path: path, members: members, network: mon.net)
+        }.sorted { $0.traffic > $1.traffic }
+        return List {
+            ForEach(groups) { group in
+                if group.members.count > 1 {
+                    DisclosureGroup {
+                        ForEach(group.members) { p in connectionRow(p) }
+                    } label: {
                         HStack {
-                            Text(e.date.formatted(date: .omitted, time: .shortened)).foregroundStyle(.secondary)
-                                .frame(width: 55, alignment: .leading)
-                            Text((e.path as NSString).lastPathComponent).lineLimit(1).help(e.path)
-                            Image(systemName: "arrow.right").foregroundStyle(.secondary)
-                            Text("\(host(e.ip)):\(e.port)").lineLimit(1).truncationMode(.middle).help("\(e.ip) · \(e.proto)")
+                            AppIcon(path: group.path)
+                            Text((group.path as NSString).lastPathComponent).fontWeight(.medium)
+                            Text("\(group.members.count) processes").foregroundStyle(.secondary)
                             Spacer()
+                            traffic(Fmt.speed(group.down), Fmt.speed(group.up))
                         }
-                        .font(.caption)
                     }
+                } else if let p = group.members.first { connectionRow(p) }
+            }
+        }.listStyle(.inset)
+        .overlay { if groups.isEmpty { Text(mon.networkAvailable ? "No matching activity." : "Waiting for a network reading…").foregroundStyle(.secondary) } }
+    }
+
+    private func connectionRow(_ p: Proc) -> some View {
+        let n = mon.net[p.pid]
+        let count = n?.conns.count ?? 0
+        let peer = n?.conns.first { matches($0.remoteIP, $0.remotePort, host($0.remoteIP), $0.local) } ?? n?.conns.first
+        return Button { mon.inspect(p) } label: {
+            HStack {
+                AppIcon(path: p.appKey)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(p.displayName).lineLimit(1)
+                    Text((count == 1 ? "1 connection" : "\(count) connections") + (peer.map { " · \(host($0.remoteIP)):\($0.remotePort)" } ?? ""))
+                        .lineLimit(1).font(.caption).foregroundStyle(.secondary)
+                }
+                Spacer()
+                traffic(Fmt.speed(n?.rateIn ?? 0), Fmt.speed(n?.rateOut ?? 0))
+            }.contentShape(Rectangle()).padding(.vertical, 4)
+        }.buttonStyle(.plain)
+    }
+
+    private func traffic(_ down: String, _ up: String) -> some View {
+        HStack {
+            Text("↓ " + down).frame(width: 115, alignment: .trailing)
+            Text("↑ " + up).frame(width: 115, alignment: .trailing)
+        }.monospacedDigit()
+    }
+
+    private var totals: some View {
+        let entries = mon.netTotals.filter { matches($0.key) }.sorted {
+            $0.value.bytesIn + $0.value.bytesOut > $1.value.bytesIn + $1.value.bytesOut
+        }
+        return VStack {
+            HStack {
+                Text("Traffic since \(mon.networkSince.formatted(date: .abbreviated, time: .shortened))")
+                Spacer()
+                Button("Reset traffic…") {
+                    mon.confirm = ConfirmRequest(title: "Reset traffic totals?", message: "Disk totals, destinations and alert windows are retained.",
+                                                 button: "Reset traffic", action: mon.resetNetworkTotals)
                 }
             }
-            .listStyle(.inset)
-            Text("Monitoring only. Blocking connections needs Apple's Network Extension entitlement (planned).")
-                .font(.caption2).foregroundStyle(.secondary)
+            List(entries, id: \.key) { path, t in
+                HStack {
+                    AppIcon(path: path)
+                    Text((path as NSString).lastPathComponent).lineLimit(1).help(path)
+                    Spacer()
+                    traffic(Fmt.bytes(t.bytesIn), Fmt.bytes(t.bytesOut))
+                }.padding(.vertical, 4)
+            }.overlay { if entries.isEmpty { Text("No matching traffic totals.").foregroundStyle(.secondary) } }
+        }
+    }
+
+    private var destinations: some View {
+        let events = mon.newDests.filter { matches($0.path, $0.ip, $0.port, host($0.ip), $0.proto) }
+        return List(events) { e in
+            HStack {
+                Text(e.date.formatted(date: .abbreviated, time: .shortened)).font(.caption).foregroundStyle(.secondary)
+                Text((e.path as NSString).lastPathComponent).lineLimit(1).help(e.path)
+                Spacer()
+                VStack(alignment: .trailing) {
+                    Text(host(e.ip) + " · " + e.port).lineLimit(1).truncationMode(.middle)
+                    Text(e.ip + " · " + e.proto).font(.caption).foregroundStyle(.secondary)
+                }.textSelection(.enabled)
+            }.padding(.vertical, 3)
+        }.overlay { if events.isEmpty { Text("No matching new destinations.").foregroundStyle(.secondary) } }
+    }
+}
+
+private struct NetworkGroup: Identifiable {
+    let path: String
+    let members: [Proc]
+    let down: Double
+    let up: Double
+    var id: String { path }
+    var traffic: Double { down + up }
+    init(path: String, members: [Proc], network: [Int32: NetProc]) {
+        self.path = path
+        self.members = members
+        down = members.reduce(0) { $0 + (network[$1.pid]?.rateIn ?? 0) }
+        up = members.reduce(0) { $0 + (network[$1.pid]?.rateOut ?? 0) }
+    }
+}
+
+private enum TrendMetric: String, CaseIterable {
+    case cpu = "CPU %", memory = "Memory MB", disk = "Writes MB/s", down = "Down MB/s", up = "Up MB/s"
+    func available(_ s: AppSample) -> Bool {
+        switch self {
+        case .disk: return s.hasWrites
+        case .up, .down: return s.networkAvailable
+        case .cpu, .memory: return true
+        }
+    }
+
+    func value(_ s: AppSample) -> Double {
+        switch self {
+        case .cpu: return s.cpu
+        case .memory: return Double(s.rss) / 1e6
+        case .disk: return s.writeRate / 1e6
+        case .down: return s.rateIn / 1e6
+        case .up: return s.rateOut / 1e6
         }
     }
 }
 
-// MARK: Process detail
-
 struct ProcessDetailView: View {
     @EnvironmentObject var mon: Monitor
-    let pid: Int32
+    let original: Proc
+    @State private var metric: TrendMetric = .cpu
 
     var body: some View {
-        let p = mon.procs.first { $0.pid == pid }
-        VStack(alignment: .leading, spacing: 8) {
+        let current = mon.procs.first { $0.key == original.key }
+        let p = current ?? original
+        VStack(alignment: .leading, spacing: 12) {
             HStack {
-                Button { mon.selectedPid = nil } label: { Label("Back", systemImage: "chevron.left") }
-                    .buttonStyle(.borderless)
+                Button { mon.selectedProcess = nil } label: { Label("Back", systemImage: "chevron.left") }
+                    .keyboardShortcut(.cancelAction)
                 Spacer()
-                if let p, !Killer.isSystem(p) {
-                    if !Killer.matches(p, mon.whitelist) {
-                        Button("Whitelist") { mon.whitelist.append(WLEntry.from(p)) }
-                        Button("Stop autostart") { mon.askStop(p, killOnSight: false) }
-                        Button("Block") { mon.askStop(p, killOnSight: true) }
-                    }
-                    Button("Quit") { Killer.kill([p], force: false) }
-                    Button("Force Kill", role: .destructive) { Killer.kill([p], force: true) }
+                if current != nil {
+                    if !Killer.isSystem(p) { Button("Quit…") { mon.review([p], force: false) } }
+                    Menu("More") { ProcessActions(p: p) }.fixedSize()
+                } else { Label("Exited · read only", systemImage: "clock") }
+            }
+            HStack {
+                Image(nsImage: AppIcon.icon(p.appKey)).resizable().frame(width: 38, height: 38)
+                VStack(alignment: .leading) {
+                    Text(p.displayName).font(.title3.bold())
+                    Text("PID \(String(p.pid)) · \(p.owner) · Started \(p.start)").foregroundStyle(.secondary)
+                    Text(p.path).font(.caption).textSelection(.enabled)
                 }
             }
-            .controlSize(.small)
-
-            if let p {
-                HStack(spacing: 8) {
-                    Image(nsImage: AppIcon.icon(p.bundlePath ?? p.path)).resizable().frame(width: 32, height: 32)
-                    VStack(alignment: .leading, spacing: 1) {
-                        Text(p.displayName).font(.headline)
-                        Text(p.path).font(.caption2).foregroundStyle(.secondary).lineLimit(2).textSelection(.enabled)
-                    }
-                }
-                HStack(spacing: 14) {
-                    Stat(label: "CPU", value: String(format: "%.1f%%", p.cpu), hot: p.cpu > 50)
-                    Stat(label: "Memory", value: Fmt.bytes(p.rss), hot: false)
-                    Stat(label: "Writing", value: Fmt.rate(p.writeRate), hot: p.writeRate > 20 * 1_048_576)
-                    Stat(label: "Written", value: p.written.map { Fmt.bytes($0) } ?? "–", hot: false)
-                    let n = mon.net[pid]
-                    Stat(label: "Net ↓/↑", value: "\(Fmt.rate(n?.rateIn ?? 0)) / \(Fmt.rate(n?.rateOut ?? 0))", hot: false)
-                }
-            } else {
-                Text("Process \(pid) has exited.").foregroundStyle(.secondary)
-            }
-
             ScrollView {
-                VStack(alignment: .leading, spacing: 4) {
-                    if let p {
-                        let fl = Flags.of(p, Flags.Context(procs: mon.procs, net: mon.net, grants: mon.tccGrants))
-                        if !fl.isEmpty {
-                            SectionTitle(text: "Flags")
-                            ForEach(fl) { f in
-                                HStack(alignment: .firstTextBaseline) {
-                                    Text(f.label).bold().foregroundStyle(FlagChips.color(f.kind))
-                                    Text(f.why).foregroundStyle(.secondary)
-                                }
-                                .font(.caption)
-                            }
+                LazyVStack(alignment: .leading, spacing: 10) {
+                    if current != nil {
+                        liveInfo(p)
+                        Divider()
+                    }
+                    trend(p)
+                    Divider()
+                    if current != nil {
+                        Text("Open for writing").font(.headline)
+                        let open = mon.openWrites[p.pid] ?? []
+                        if p.uid != getuid() {
+                            Text("File handles are unavailable for other users.").foregroundStyle(.secondary)
+                        } else if open.isEmpty {
+                            Text("No writable files observed in the latest scan.").foregroundStyle(.secondary)
+                        }
+                        ForEach(open) { f in
+                            FileRow(path: f.path, right: Fmt.bytes(f.size) + (f.growth > 0 ? " · +" + Fmt.speed(f.growth) : ""))
                         }
                     }
-                    SectionTitle(text: "Open for writing now")
-                    let open = mon.openWrites[pid] ?? []
-                    if p.map({ $0.uid != getuid() }) ?? false {
-                        Text("Not visible for root processes.").font(.caption).foregroundStyle(.secondary)
-                    } else if open.isEmpty {
-                        Text("Nothing open for writing right now.").font(.caption).foregroundStyle(.secondary)
+                    Text("Attributed growth · last 10 min").font(.headline)
+                    let files = mon.files.byProcess[p.key] ?? []
+                    if files.isEmpty { Text("No attributed growth. Shared or brief writes may only appear in Disk.").foregroundStyle(.secondary) }
+                    ForEach(files) { t in
+                        FileRow(path: t.path, right: Fmt.signed(t.bytes) + (t.events > 0 ? " · \(t.events) events" : ""))
                     }
-                    ForEach(open.prefix(30)) { f in
-                        FileRow(path: f.path, right: Fmt.bytes(f.size) + (f.growth > 1024 ? "  +" + Fmt.rate(f.growth) : ""))
-                    }
+                    if current != nil { connections(p) }
+                }.padding(.trailing, 10)
+            }
+        }.padding(18)
+    }
 
-                    SectionTitle(text: "Written in the last 10 min")
-                    let touched = mon.files.byPid[pid] ?? []
-                    if touched.isEmpty {
-                        Text("No attributed writes. Short writes by root processes can't be attributed; check Disk › Where writes are landing.")
-                            .font(.caption).foregroundStyle(.secondary)
-                    }
-                    ForEach(touched.prefix(30)) { t in
-                        FileRow(path: t.path, right: (t.bytes >= 0 ? "+" : "−") + Fmt.bytes(abs(t.bytes)) + " · \(t.events)×")
-                    }
+    @ViewBuilder private func liveInfo(_ p: Proc) -> some View {
+        let status = Killer.eligibility(mon.procs, whitelist: mon.whitelist)[p.pid]
+        let flags = Flags.of(p, Flags.Context(procs: mon.procs, net: mon.net, grants: mon.tccGrants))
+        HStack(spacing: 24) {
+            Stat(label: "CPU · per core", value: SortKey.cpu.value(p), hot: false)
+            Stat(label: "Memory", value: SortKey.mem.value(p), hot: false)
+            Stat(label: "Writing", value: SortKey.write.value(p), hot: false)
+            Stat(label: "Lifetime writes", value: p.written.map(Fmt.bytes) ?? "Unavailable", hot: false)
+        }
+        if let status, status != .eligible { Label(status.rawValue, systemImage: "shield").foregroundStyle(.secondary) }
+        ForEach(flags) { flag in
+            HStack(alignment: .firstTextBaseline) {
+                Text(flag.label).fontWeight(.medium).foregroundStyle(FlagChips.color(flag.kind))
+                Text(flag.why).foregroundStyle(.secondary)
+            }.font(.callout)
+        }
+    }
 
-                    SectionTitle(text: "Network connections")
-                    let conns = mon.net[pid]?.conns ?? []
-                    if conns.isEmpty { Text("None right now.").font(.caption).foregroundStyle(.secondary) }
-                    ForEach(conns.prefix(40)) { c in
-                        HStack {
-                            Text("\(host(c.remoteIP)):\(c.remotePort)").lineLimit(1).truncationMode(.middle)
-                                .help("\(c.remoteIP) · \(c.proto) · local \(c.local)")
-                            Spacer()
-                            Text("↓ \(Fmt.bytes(c.bytesIn))  ↑ \(Fmt.bytes(c.bytesOut))").monospacedDigit().foregroundStyle(.secondary)
-                        }
-                        .font(.caption)
-                    }
-                }
-                .padding(.trailing, 8)
+    @ViewBuilder private func trend(_ p: Proc) -> some View {
+        let points = (mon.history[p.appKey] ?? []).filter(metric.available)
+        HStack {
+            Text("App and helpers · last 10 min").font(.headline)
+            Spacer()
+            Picker("Metric", selection: $metric) {
+                ForEach(TrendMetric.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+            }.frame(width: 180)
+        }
+        if points.count > 1 {
+            Chart(points) { point in
+                LineMark(x: .value("Time", point.date), y: .value(metric.rawValue, metric.value(point)),
+                         series: .value("Period", point.series))
+            }.timeAxis().frame(height: 110).accessibilityLabel("App trend · \(metric.rawValue)")
+        } else { Text(points.isEmpty ? "No readings available for this metric." : "Waiting for another reading.").foregroundStyle(.secondary) }
+    }
+
+    @ViewBuilder private func connections(_ p: Proc) -> some View {
+        Text("Network connections").font(.headline)
+        let rows = mon.net[p.pid]?.conns ?? []
+        if rows.isEmpty { Text(mon.networkAvailable ? "No active connections." : "Network data unavailable.").foregroundStyle(.secondary) }
+        ForEach(rows) { c in
+            HStack {
+                VStack(alignment: .leading) {
+                    Text("\(host(c.remoteIP)) · port \(c.remotePort)").lineLimit(1).truncationMode(.middle)
+                    Text("\(c.remoteIP) · \(c.proto) · local \(c.local)").font(.caption).foregroundStyle(.secondary)
+                }.textSelection(.enabled)
+                Spacer()
+                Text("↓ \(Fmt.bytes(c.bytesIn))   ↑ \(Fmt.bytes(c.bytesOut))").monospacedDigit()
             }
         }
     }
@@ -237,12 +287,25 @@ struct FileRow: View {
     let right: String
     var body: some View {
         HStack {
-            Text(Fmt.path(path)).lineLimit(1).truncationMode(.head).help(path)
+            Text(Fmt.path(path)).lineLimit(1).truncationMode(.head).help(path).textSelection(.enabled)
             Spacer()
             Text(right).monospacedDigit().foregroundStyle(.secondary)
-            Button { reveal(path) } label: { Image(systemName: "magnifyingglass") }
-                .buttonStyle(.borderless).help("Reveal in Finder")
+            Button { NSWorkspace.shared.selectFile(path, inFileViewerRootedAtPath: "") } label: {
+                Label("Reveal \(Fmt.path(path)) in Finder", systemImage: "magnifyingglass").labelStyle(.iconOnly)
+            }.buttonStyle(.borderless)
         }
-        .font(.caption)
+    }
+}
+
+extension View {
+    /// Keep the first and last time labels clear of the vertical axis and plot edges.
+    func timeAxis() -> some View {
+        chartXScale(range: .plotDimension(startPadding: 32, endPadding: 32))
+            .chartXAxis {
+                AxisMarks(values: .automatic(desiredCount: 5)) { _ in
+                    AxisGridLine()
+                    AxisValueLabel(anchor: .top)
+                }
+            }
     }
 }

@@ -1,6 +1,7 @@
 import Foundation
 import Darwin
 import Security
+import os
 
 struct Proc: Identifiable {
     let pid: Int32
@@ -20,9 +21,10 @@ struct Proc: Identifiable {
     var written: UInt64?     // lifetime bytes written, nil = unknown (no permission)
     var writeRate: Double = 0
 
-    var id: Int32 { pid }
-    /// Survives pid reuse: a new process with the same pid has a different start time.
-    var key: String { "\(pid)@\(start)" }
+    var id: String { key }
+    /// Keep a replaced executable or recycled PID separate in lists, histories and actions.
+    var key: String { "\(pid)@\(start):\(uid):\(path)" }
+    var appKey: String { bundlePath ?? path }
     var name: String { (path as NSString).lastPathComponent }
     /// Outermost bundle: "/Applications/Foo.app/.../Bar.app/x" -> "/Applications/Foo.app"
     var bundlePath: String? {
@@ -42,6 +44,12 @@ enum Sampler {
     /// Runs a tool and returns stdout. Killed after `timeout` so a hung tool can't stall the caller.
     @discardableResult
     static func run(_ exe: String, _ args: [String], timeout: TimeInterval = 5) -> String {
+        runCommand(exe, args, timeout: timeout).output
+    }
+
+    /// Keep a command failure separate from a valid, empty read.
+    static func runCommand(_ exe: String, _ args: [String], timeout: TimeInterval = 5)
+        -> (output: String, succeeded: Bool) {
         let p = Process()
         p.executableURL = URL(fileURLWithPath: exe)
         p.arguments = args
@@ -49,13 +57,13 @@ enum Sampler {
         let out = Pipe()
         p.standardOutput = out
         p.standardError = FileHandle.nullDevice
-        do { try p.run() } catch { return "" }
+        do { try p.run() } catch { return ("", false) }
         let watchdog = DispatchWorkItem { if p.isRunning { p.terminate() } }
         DispatchQueue.global().asyncAfter(deadline: .now() + timeout, execute: watchdog)
         let data = out.fileHandleForReading.readDataToEndOfFile()
         p.waitUntilExit()
         watchdog.cancel()
-        return String(decoding: data, as: UTF8.self)
+        return (String(decoding: data, as: UTF8.self), p.terminationReason == .exit && p.terminationStatus == 0)
     }
 
     private static func tokens(_ line: Substring) -> (next: () -> Substring, rest: () -> String) {
@@ -70,7 +78,9 @@ enum Sampler {
 
     /// Full process list. /bin/ps is setuid root, so this sees every process.
     static func processes() -> [Proc] {
-        let out = run("/bin/ps", ["-axo", "pid=,ppid=,uid=,%cpu=,rss=,lstart=,comm="])
+        let result = runCommand("/bin/ps", ["-axo", "pid=,ppid=,uid=,%cpu=,rss=,lstart=,comm="])
+        guard result.succeeded else { return [] }
+        let out = result.output
         let me = getuid()
         var res: [Proc] = []
         res.reserveCapacity(1024)
@@ -89,7 +99,9 @@ enum Sampler {
                 (_, _, p.verifying) = bundleInfoAsync(path)  // plain executable: signature only
                 p.signed = p.verifying ? nil : signed(path)
             }
-            if path.hasPrefix("/"), !Killer.isSystem(p) { p.exeMissing = access(path, F_OK) != 0 }
+            if path.hasPrefix("/"), !Killer.isSystem(p), access(path, F_OK) != 0 {
+                p.exeMissing = errno == ENOENT
+            }
             res.append(p)
         }
         return res
@@ -113,18 +125,16 @@ enum Sampler {
 
     static func pidPath(_ pid: Int32) -> String? {
         var buf = [CChar](repeating: 0, count: 4096)
-        return proc_pidpath(pid, &buf, UInt32(buf.count)) > 0 ? String(cString: buf) : nil
+        return proc_pidpath(pid, &buf, UInt32(buf.count)) > 0 ? String(decoding: buf.prefix { $0 != 0 }.map { UInt8(bitPattern: $0) }, as: UTF8.self) : nil
     }
 
     // MARK: bundle identity
 
-    private static let lock = NSLock()
-    private static var bundleCache: [String: (stamp: String, exe: String?, id: String?, team: String?, signed: Bool)] = [:]
-    private static let appleIssued: SecRequirement? = {
-        var r: SecRequirement?
-        SecRequirementCreateWithString("anchor apple generic" as CFString, [], &r)
-        return r
-    }()
+    private struct SignatureCache {
+        var entries: [String: (stamp: String, exe: String?, id: String?, team: String?, signed: Bool)] = [:]
+        var pending: Set<String> = []
+    }
+    private static let signatures = OSAllocatedUnfairLock(initialState: SignatureCache())
 
     /// Identity of the files the signature check depends on. ctime can't be set by a normal
     /// user, so any in-place edit or replacement of the executable or Info.plist changes it.
@@ -150,47 +160,40 @@ enum Sampler {
         let st = stamp(bundlePath, exe: exe)
         let id = plist?["CFBundleIdentifier"] as? String
         let (isSigned, team) = signature(bundlePath)
-        lock.lock()
-        if bundleCache.count > 2000 { bundleCache.removeAll() }
-        bundleCache[bundlePath] = (st, exe, id, team, isSigned)
-        lock.unlock()
+        signatures.withLock { state in
+            if state.entries.count >= 2000 { state.entries.removeAll(keepingCapacity: true) }
+            state.entries[bundlePath] = (st, exe, id, team, isSigned)
+        }
         return (id, team)
     }
 
     private static func cachedInfo(_ bundlePath: String) -> (id: String?, team: String?)? {
-        lock.lock()
-        let c = bundleCache[bundlePath]
-        lock.unlock()
+        let c = signatures.withLock { $0.entries[bundlePath] }
         guard let c, c.stamp == stamp(bundlePath, exe: c.exe) else { return nil }
         return (c.id, c.team)
     }
 
     /// Signature verdict from the cache; nil until checked.
     static func signed(_ path: String) -> Bool? {
-        lock.lock(); defer { lock.unlock() }
-        return bundleCache[path]?.signed
+        signatures.withLock { $0.entries[path]?.signed }
     }
 
     /// CFBundleExecutable of an already-checked bundle.
     static func mainExecutable(_ bundlePath: String) -> String? {
-        lock.lock(); defer { lock.unlock() }
-        return bundleCache[bundlePath]?.exe.map { bundlePath + "/Contents/MacOS/" + $0 }
+        signatures.withLock { $0.entries[bundlePath]?.exe }.map { bundlePath + "/Contents/MacOS/" + $0 }
     }
 
     private static let verifyQueue = DispatchQueue(label: "warden.codesign", qos: .utility)
-    private static var verifyPending: Set<String> = []
 
     /// Non-blocking variant for the 2 s sampling loop: hashing a multi-GB game binary can take
     /// a minute on a busy disk. Returns verifying=true until the background check has finished.
     static func bundleInfoAsync(_ bundlePath: String) -> (String?, String?, Bool) {
         if let c = cachedInfo(bundlePath) { return (c.id, c.team, false) }
-        lock.lock()
-        let first = verifyPending.insert(bundlePath).inserted
-        lock.unlock()
+        let first = signatures.withLock { $0.pending.insert(bundlePath).inserted }
         if first {
             verifyQueue.async {
                 _ = bundleInfo(bundlePath)
-                lock.lock(); verifyPending.remove(bundlePath); lock.unlock()
+                _ = signatures.withLock { $0.pending.remove(bundlePath) }
             }
         }
         let id = NSDictionary(contentsOfFile: bundlePath + "/Contents/Info.plist")?["CFBundleIdentifier"] as? String
@@ -200,7 +203,10 @@ enum Sampler {
     /// Valid Apple-issued signature, and its team. Apple's own apps (Safari…) are signed with no team.
     private static func signature(_ path: String) -> (Bool, String?) {
         var code: SecStaticCode?
-        guard SecStaticCodeCreateWithPath(URL(fileURLWithPath: path) as CFURL, [], &code) == errSecSuccess, let code,
+        var requirement: SecRequirement?
+        guard SecRequirementCreateWithString("anchor apple generic" as CFString, [], &requirement) == errSecSuccess,
+              let appleIssued = requirement,
+              SecStaticCodeCreateWithPath(URL(fileURLWithPath: path) as CFURL, [], &code) == errSecSuccess, let code,
               SecStaticCodeCheckValidity(code, SecCSFlags(rawValue: kSecCSDoNotValidateResources), appleIssued) == errSecSuccess
         else { return (false, nil) }
         var info: CFDictionary?
@@ -232,19 +238,20 @@ enum Sampler {
             }
         }
         guard r == KERN_SUCCESS else { return 0 }
-        let page = UInt64(vm_kernel_page_size)
+        let page = UInt64(getpagesize())
         let app = UInt64(stats.internal_page_count) - min(UInt64(stats.internal_page_count), UInt64(stats.purgeable_count))
         return (app + UInt64(stats.wire_count) + UInt64(stats.compressor_page_count)) * page
     }
 
     struct Disk { var free: Int64 = 0; var important: Int64 = 0; var total: Int64 = 0 }
 
-    static func disk() -> Disk {
+    static func disk() -> Disk? {
         let v = try? URL(fileURLWithPath: "/System/Volumes/Data").resourceValues(forKeys: [
             .volumeAvailableCapacityKey, .volumeAvailableCapacityForImportantUsageKey, .volumeTotalCapacityKey])
-        return Disk(free: Int64(v?.volumeAvailableCapacity ?? 0),
-                    important: v?.volumeAvailableCapacityForImportantUsage ?? 0,
-                    total: Int64(v?.volumeTotalCapacity ?? 0))
+        guard let free = v?.volumeAvailableCapacity, let total = v?.volumeTotalCapacity,
+              total > 0, (0...total).contains(free) else { return nil }
+        return Disk(free: Int64(free), important: v?.volumeAvailableCapacityForImportantUsage ?? 0,
+                    total: Int64(total))
     }
 }
 
@@ -253,7 +260,8 @@ enum Fmt {
         ByteCountFormatter.string(fromByteCount: Int64(b), countStyle: .file)
     }
     static func rate(_ bps: Double) -> String {
-        bps < 1024 ? "–" : bytes(Int64(bps)) + "/s"
+        if bps <= 0 { return "0 B/s" }
+        return bps < 1000 ? "<1 KB/s" : bytes(Int64(bps)) + "/s"
     }
     static func signed(_ b: Int64) -> String {
         (b >= 0 ? "+" : "−") + bytes(abs(b))

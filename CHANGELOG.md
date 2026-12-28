@@ -7,6 +7,35 @@ Warden is in **alpha**: anything may still change between releases. The app itse
 
 > **Renumbered on 2026-09-30:** the first two releases were originally published as 1.0.0 and 1.1.0. They are now 0.1.0-alpha.1 and 0.1.0-alpha.2 to reflect that Warden is pre-release software. One commit message in the history still says "(1.1)"; it refers to 0.1.0-alpha.2.
 
+## [Unreleased]
+
+### Added
+- Resizable menu bar dashboard with a scrolling process list and the latest alert. It remembers its size, position and sort order.
+- Separate resizable Inspector for Live, Disk, Network, Alerts, Review processes, Rules and Settings.
+- Expandable app groups, a session pin for one app, a pausable Live list and ten-minute CPU, memory, writes and network charts for apps and helpers.
+- Searchable alerts and saved incidents with time ranges, contributors, free-space readings and folder growth when available. Open an incident from a notification or the free-space chart and inspect a current process from the saved evidence. Mute notifications by category for 15 minutes, an hour or a day.
+- Folder scans now include direct files and support saving a session baseline to compare growth, shrinkage and removals. Incomplete scans report skipped items and skip comparisons.
+- Searchable network activity and destination history. Disk and network totals have independent resets.
+- Rule search, an Enforce preview and pause control, startup recovery records, retryable restores and Restore all.
+- Standalone fixture tests and optional offscreen light and dark UI renders. The macOS workflow runs the fixtures, type-checks Swift 6 and verifies signatures, checksums and architectures for all three archives.
+
+### Changed
+- Start at login and macOS notifications are opt-in through Settings. Warden no longer asks on first launch. Hostname lookups default to off. Notifications hide app names, paths and destinations by default.
+- Alert thresholds use decimal GB. A zero threshold disables an alert. Write and upload settings share a clearly labeled interval.
+- Purge is now Review processes. Selection tools replace prior choices. Only visible checked rows are reviewed. Root and other users require opt-in. Permissions alone do not count as attention flags.
+- Stop autostart can disable future starts without quitting. Block and Enforce request normal quits without automatic force escalation. Persistent changes use detected launch jobs with a known prior state.
+- Local data controls separate alerts, logs, learned addresses and free-space history. The destination list ages out older addresses individually. The free-space graph survives restarts and shows gaps and the observed time span.
+
+### Fixed
+- Process details remain tied to a PID, start time and executable path. Exited instances become read-only. Pending signers and protected descendants are spared by automatic actions.
+- Block only requests quits for processes owned by the current user. Unreadable protection rules pause automatic and bulk actions and preserve the original data.
+- Unread status follows individual alerts across restarts. Searching and opening one alert no longer clears unrelated unread items.
+- Failed samples no longer turn lifetime counters into sudden writes or missing capacity into a full-disk alert. A failed network read does not consume the initial learning pass.
+- Sequential writers receive separate growth estimates. Shared growth is counted once per folder. Quiet now requires both disk and network readings and describes only the latest sample.
+- Failed or cancelled startup restoration retains the unresolved jobs for retry. A cancelled disk scan no longer shows a previous folder’s total.
+- Quit and force quit have explicit confirmation and result reporting. The default confirmation action cancels.
+- Warden saves history in the background, finishes pending writes on quit and reports problems loading or saving state.
+
 ## [0.2.0-alpha.1] - 2026-10-02
 
 ### Added
@@ -66,6 +95,7 @@ Warden is in **alpha**: anything may still change between releases. The app itse
 - Start at login (asked on first run), single-instance guard, hardened runtime.
 - Universal (Apple Silicon + Intel) builds and a test suite.
 
+[Unreleased]: https://github.com/hcohm/Warden/compare/v0.2.0-alpha.1...HEAD
 [0.2.0-alpha.1]: https://github.com/hcohm/Warden/compare/v0.1.0-alpha.2...v0.2.0-alpha.1
 [0.1.0-alpha.2]: https://github.com/hcohm/Warden/compare/v0.1.0-alpha.1...v0.1.0-alpha.2
 [0.1.0-alpha.1]: https://github.com/hcohm/Warden/tree/v0.1.0-alpha.1

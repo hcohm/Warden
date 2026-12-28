@@ -16,7 +16,7 @@ struct WLEntry: Codable, Hashable, Identifiable {
     var isLoose: Bool { kind == .substring || (kind == .app && team == nil) }
     var detail: String {
         switch kind {
-        case .app: return team.map { "\(value) · team \($0)" } ?? "\(value) · unsigned, pinned to \(pinnedPath ?? "?")"
+        case .app: return team.map { "\(value) · team \($0)" } ?? "\(value) · no verified team, pinned to \(pinnedPath ?? "?")"
         case .path: return value.hasSuffix("/") ? "anything under \(value)" : value
         case .substring: return "any path containing “\(value)” (loose)"
         }
@@ -27,6 +27,7 @@ struct WLEntry: Codable, Hashable, Identifiable {
         case .app:
             guard p.bundleID == value else { return false }
             if let team { return p.teamID == team }
+            guard let pinnedPath else { return false }
             return p.bundlePath == pinnedPath
         case .path:
             return value.hasSuffix("/") ? p.path.hasPrefix(value) : p.path == value
@@ -44,7 +45,13 @@ struct WLEntry: Codable, Hashable, Identifiable {
 
     /// The rule the "Whitelist" buttons create for a running process.
     static func from(_ p: Proc) -> WLEntry {
-        if let b = p.bundlePath, let e = app(at: b) { return e }
+        // Use the inspected identity instead of re-hashing a potentially large app
+        // on the main thread or reading a different binary after an app update.
+        if let b = p.bundlePath, let id = p.bundleID, !p.verifying {
+            let name = ((b as NSString).lastPathComponent as NSString).deletingPathExtension
+            return WLEntry(kind: .app, value: id, team: p.teamID,
+                           pinnedPath: p.teamID == nil ? b : nil, label: name)
+        }
         return WLEntry(kind: .path, value: p.path, label: p.name)
     }
 
@@ -67,12 +74,15 @@ struct WLEntry: Codable, Hashable, Identifiable {
 
     static let storeKey = "whitelist.v2"
 
-    static func load() -> [WLEntry] {
-        if let data = UserDefaults.standard.data(forKey: storeKey),
-           let l = try? JSONDecoder().decode([WLEntry].self, from: data) { return l }
-        // v1 stored plain substrings; keep their behaviour but mark them loose so they stand out.
-        let domain = UserDefaults.standard.persistentDomain(forName: Bundle.main.bundleIdentifier ?? "") ?? [:]
-        if let old = domain["whitelist"] as? [String] {
+    /// Only a new installation may use the default list. An unreadable list
+    /// must suspend policy decisions and remain untouched for recovery.
+    static func load(from store: UserDefaults = .standard) -> [WLEntry]? {
+        if let saved = store.object(forKey: storeKey) {
+            guard let data = saved as? Data else { return nil }
+            return try? JSONDecoder().decode([WLEntry].self, from: data)
+        }
+        if let saved = store.object(forKey: "whitelist") {
+            guard let old = saved as? [String] else { return nil }
             return old.map { WLEntry(kind: .substring, value: $0, label: "*" + $0) }
         }
         return defaults()

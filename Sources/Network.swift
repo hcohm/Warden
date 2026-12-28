@@ -37,7 +37,22 @@ struct NetEvent: Identifiable, Codable {
 /// and sees every process. Monitoring only: blocking needs a Network Extension entitlement.
 enum NetSampler {
     static func sample() -> [Int32: NetProc] {
-        parse(Sampler.run("/usr/bin/nettop", ["-L", "1", "-x", "-n", "-J", "bytes_in,bytes_out"]))
+        read() ?? [:]
+    }
+
+    /// Header-only is a valid observation of no activity. A failed or unrecognized
+    /// read must not consume the initial learning pass or reset the counters.
+    static func read() -> [Int32: NetProc]? {
+        let result = Sampler.runCommand("/usr/bin/nettop", ["-L", "1", "-x", "-n", "-J", "bytes_in,bytes_out"])
+        return validatedSample(result.output, succeeded: result.succeeded)
+    }
+
+    static func validatedSample(_ text: String, succeeded: Bool) -> [Int32: NetProc]? {
+        guard succeeded, let header = text.split(separator: "\n").first,
+              header.contains("bytes_in,bytes_out") else { return nil }
+        let rows = parse(text)
+        if rows.isEmpty && text.split(separator: "\n").count > 1 { return nil }
+        return rows
     }
 
     /// Lines are "name.pid,in,out," for a process, followed by "tcp4 local<->remote,in,out,"
@@ -49,8 +64,8 @@ enum NetSampler {
             var cols = line.split(separator: ",", omittingEmptySubsequences: false)
             if cols.last == "" { cols.removeLast() }
             guard cols.count >= 3 else { continue }
-            let bout = UInt64(cols.removeLast()) ?? 0
-            let bin = UInt64(cols.removeLast()) ?? 0
+            let bout = UInt64(cols.removeLast())
+            let bin = UInt64(cols.removeLast())
             let head = cols.joined(separator: ",")
             guard !head.isEmpty else { continue }
             if let sp = head.firstIndex(of: " "), ["tcp4", "tcp6", "udp4", "udp6"].contains(head[..<sp]) {
@@ -65,9 +80,11 @@ enum NetSampler {
                     }
                     continue
                 }
-                res[pid]?.conns.append(NetConn(proto: proto, local: local, remoteIP: ip, remotePort: port, bytesIn: bin, bytesOut: bout))
+                res[pid]?.conns.append(NetConn(proto: proto, local: local, remoteIP: ip, remotePort: port, bytesIn: bin ?? 0, bytesOut: bout ?? 0))
             } else {
-                guard let dot = head.lastIndex(of: "."), let pid = Int32(head[head.index(after: dot)...]) else { current = nil; continue }
+                // A missing process total cannot reset the next delta to the lifetime counter.
+                guard let bin, let bout, let dot = head.lastIndex(of: "."),
+                      let pid = Int32(head[head.index(after: dot)...]) else { current = nil; continue }
                 current = pid
                 res[pid] = NetProc(pid: pid, name: String(head[..<dot]), bytesIn: bin, bytesOut: bout)
             }
@@ -95,39 +112,40 @@ enum NetSampler {
 
 /// Reverse DNS with a cache. Lookups go to the system resolver, i.e. whatever DNS server
 /// the Mac already uses; they can be switched off in Settings.
+@MainActor
 final class HostResolver {
     static let shared = HostResolver()
-    private let lock = NSLock()
     private var cache: [String: String] = [:]
     private var pending: Set<String> = []
-    private let sem = DispatchSemaphore(value: 4)
-    var onResolve: (() -> Void)?
+    private let queue: OperationQueue = {
+        let q = OperationQueue()
+        q.qualityOfService = .utility
+        q.maxConcurrentOperationCount = 4
+        return q
+    }()
 
     func name(_ ip: String) -> String? {
-        lock.lock(); defer { lock.unlock() }
+        guard UserDefaults.standard.bool(forKey: Keys.resolveHosts) else { return nil }
         return cache[ip]
     }
 
     func request(_ ip: String) {
-        guard !NetSampler.isLocal(ip) else { return }
-        lock.lock()
-        if cache[ip] != nil || pending.contains(ip) || pending.count > 256 { lock.unlock(); return }
+        guard UserDefaults.standard.bool(forKey: Keys.resolveHosts), !NetSampler.isLocal(ip) else { return }
+        guard cache[ip] == nil, !pending.contains(ip), pending.count < 256 else { return }
         pending.insert(ip)
-        lock.unlock()
-        DispatchQueue.global(qos: .utility).async {
-            self.sem.wait()
-            let name = Self.reverse(ip) ?? ip
-            self.sem.signal()
-            self.lock.lock()
-            self.pending.remove(ip)
-            if self.cache.count > 5000 { self.cache.removeAll() }
-            self.cache[ip] = name
-            self.lock.unlock()
-            DispatchQueue.main.async { self.onResolve?() }
+        queue.addOperation {
+            let enabled = UserDefaults.standard.bool(forKey: Keys.resolveHosts)
+            let name = enabled ? Self.reverse(ip) ?? ip : nil
+            DispatchQueue.main.async {
+                self.pending.remove(ip)
+                guard let name, UserDefaults.standard.bool(forKey: Keys.resolveHosts) else { return }
+                if self.cache.count >= 5000 { self.cache.removeAll(keepingCapacity: true) }
+                self.cache[ip] = name
+            }
         }
     }
 
-    private static func reverse(_ ip: String) -> String? {
+    nonisolated private static func reverse(_ ip: String) -> String? {
         var hints = addrinfo()
         hints.ai_flags = AI_NUMERICHOST
         var res: UnsafeMutablePointer<addrinfo>?
@@ -135,6 +153,6 @@ final class HostResolver {
         defer { freeaddrinfo(res) }
         var host = [CChar](repeating: 0, count: Int(NI_MAXHOST))
         guard getnameinfo(ai.pointee.ai_addr, ai.pointee.ai_addrlen, &host, socklen_t(host.count), nil, 0, NI_NAMEREQD) == 0 else { return nil }
-        return String(cString: host)
+        return String(decoding: host.prefix { $0 != 0 }.map { UInt8(bitPattern: $0) }, as: UTF8.self)
     }
 }
