@@ -67,11 +67,9 @@ final class WardenDelegate: NSObject, NSApplicationDelegate, UNUserNotificationC
     }
 
     func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse,
-                                withCompletionHandler completion: @escaping @Sendable () -> Void) {
+                                withCompletionHandler completion: @escaping () -> Void) {
         let id = UUID(uuidString: response.notification.request.identifier)
-        DispatchQueue.main.async {
-            InspectorController.shared.open(.alerts, alert: id)
-            completion()
-        }
+        DispatchQueue.main.async { InspectorController.shared.open(.alerts, alert: id) }
+        completion()
     }
 }
