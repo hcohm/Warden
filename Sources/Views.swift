@@ -2,7 +2,7 @@ import SwiftUI
 import AppKit
 
 enum Tab: String, CaseIterable {
-    case live = "Live", disk = "Disk", net = "Network", alerts = "Alerts"
+    case live = "Live", disk = "Disk", net = "Network", alerts = "Alerts", flagged = "Flagged"
     case purge = "Review processes", rules = "Rules", settings = "Settings"
 
     var icon: String {
@@ -11,6 +11,7 @@ enum Tab: String, CaseIterable {
         case .disk: return "externaldrive"
         case .net: return "network"
         case .alerts: return "bell"
+        case .flagged: return "flag"
         case .purge: return "checklist"
         case .rules: return "checkmark.shield"
         case .settings: return "gearshape"
@@ -164,6 +165,7 @@ struct InspectorView: View {
                         case .disk: DiskView()
                         case .net: NetView()
                         case .alerts: AlertsView()
+                        case .flagged: FlaggedView()
                         case .purge: PurgeView()
                         case .rules: RulesView()
                         case .settings: SettingsView()

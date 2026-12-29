@@ -33,6 +33,7 @@ enum Keys {
     static let resolveHosts = "resolveHosts"
     static let uploadAlertGB = "uploadAlertGB"
     static let notifyNewDest = "notifyNewDest"
+    static let showFlags = "showFlags"
 
     static func register() {
         UserDefaults.standard.register(defaults: [
@@ -44,6 +45,7 @@ enum Keys {
             resolveHosts: false,
             uploadAlertGB: 1.0,
             notifyNewDest: false,
+            showFlags: true,
             "redactNotifications": true,
         ])
     }
@@ -95,6 +97,16 @@ final class Monitor: ObservableObject {
     @Published var lastSampleAt: Date?
     @Published var networkAvailable = false
     var history = AppHistory()
+    /// What the user flagged, newest first.
+    @Published var flagged: [UserFlag] = []
+    private var flagCache: (sample: Date, context: Flags.Context)?
+    /// Shared by every row until the next sample, because building it goes through all processes.
+    var flagContext: Flags.Context {
+        if let flagCache, flagCache.sample == lastSampleAt { return flagCache.context }
+        let context = Flags.Context(procs: procs, net: net, grants: tccGrants)
+        if let lastSampleAt { flagCache = (lastSampleAt, context) }
+        return context
+    }
     @Published var isManagingRules = false
     let ruleSession = RuleSession()
 
@@ -382,8 +394,8 @@ final class Monitor: ObservableObject {
         alerts.insert(a, at: 0)
         unread.insert(a.id)
         if alerts.count > 300 {
-            unread.subtract(alerts.dropFirst(300).map(\.id))
-            alerts.removeLast(alerts.count - 300)
+            alerts = retained(alerts)
+            unread.formIntersection(alerts.map(\.id))
         }
         guard !preview else { return }
         let url = logURL
@@ -397,6 +409,11 @@ final class Monitor: ObservableObject {
         c.body = redact ? "Open Warden to inspect this alert." : body
         c.sound = .default
         UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: a.id.uuidString, content: c, trigger: nil))
+    }
+
+    /// The newest 300, plus older ones the user flagged.
+    private func retained(_ list: [WardenAlert]) -> [WardenAlert] {
+        list.enumerated().filter { $0.offset < 300 || isFlagged(.alert($0.element)) }.map(\.element)
     }
 
     /// For rules acting on their own. Something that keeps relaunching gets one alert per outcome
@@ -456,6 +473,7 @@ final class Monitor: ObservableObject {
         var unseen: Int?
         var unread: Set<UUID>?
         var version: Int?
+        var flagged: [UserFlag]?
     }
 
     private func loadState() {
@@ -475,7 +493,8 @@ final class Monitor: ObservableObject {
         totals = s.totals
         totalsSince = s.since
         networkSince = s.networkSince ?? s.since
-        alerts = Array(s.alerts.prefix(300))
+        flagged = s.flagged ?? []
+        alerts = retained(s.alerts)
         netTotals = s.netTotals ?? [:]
         destinations = s.destinations ?? DestinationBook(legacy: s.knownDests ?? [:])
         newDests = s.newDests ?? []
@@ -495,7 +514,7 @@ final class Monitor: ObservableObject {
         }
         return Saved(totals: totals, since: totalsSince, alerts: alerts, netTotals: netTotals,
                      newDests: newDests, destinations: destinations, freeHistory: freeHistory,
-                     networkSince: networkSince, mutes: mutes, unseen: unseen, unread: unread, version: 3)
+                     networkSince: networkSince, mutes: mutes, unseen: unseen, unread: unread, version: 3, flagged: flagged)
     }
 
     private var savePending = false
@@ -554,10 +573,13 @@ final class Monitor: ObservableObject {
     func clearAlerts() {
         selectedAlertID = nil
         alertSearch = ""
-        alerts = []
+        alerts.removeAll { !isFlagged(.alert($0)) }
         unread.removeAll()
         saveState()
     }
+
+    /// Executables seen talking to an external address.
+    func apps(contacting ip: String) -> [String] { destinations.apps(contacting: ip) }
 
     func forgetDestinations() {
         destinations = DestinationBook()

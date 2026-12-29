@@ -2,7 +2,7 @@ import SwiftUI
 import AppKit
 import Charts
 
-@MainActor private func host(_ ip: String) -> String {
+@MainActor func host(_ ip: String) -> String {
     guard UserDefaults.standard.bool(forKey: Keys.resolveHosts) else { return ip }
     if let n = HostResolver.shared.name(ip) { return n }
     HostResolver.shared.request(ip)
@@ -61,8 +61,11 @@ struct NetView: View {
                             AppIcon(path: group.path)
                             Text((group.path as NSString).lastPathComponent).fontWeight(.medium)
                             Text("\(group.members.count) processes").foregroundStyle(.secondary)
+                            AppFlags(group.members)
+                            flaggedAddresses(group.members)
                             Spacer()
                             traffic(Fmt.speed(group.down), Fmt.speed(group.up))
+                            FlagButton(.app(group.path))
                         }
                     }
                 } else if let p = group.members.first { connectionRow(p) }
@@ -75,18 +78,35 @@ struct NetView: View {
         let n = mon.net[p.pid]
         let count = n?.conns.count ?? 0
         let peer = n?.conns.first { matches($0.remoteIP, $0.remotePort, host($0.remoteIP), $0.local) } ?? n?.conns.first
-        return Button { mon.inspect(p) } label: {
-            HStack {
-                AppIcon(path: p.appKey)
-                VStack(alignment: .leading, spacing: 3) {
-                    Text(p.displayName).lineLimit(1)
-                    Text((count == 1 ? "1 connection" : "\(count) connections") + (peer.map { " · \(host($0.remoteIP)):\($0.remotePort)" } ?? ""))
-                        .lineLimit(1).font(.caption).foregroundStyle(.secondary)
-                }
-                Spacer()
-                traffic(Fmt.speed(n?.rateIn ?? 0), Fmt.speed(n?.rateOut ?? 0))
-            }.contentShape(Rectangle()).padding(.vertical, 4)
-        }.buttonStyle(.plain)
+        return HStack {
+            Button { mon.inspect(p) } label: {
+                HStack {
+                    AppIcon(path: p.appKey)
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(p.displayName).lineLimit(1)
+                        Text((count == 1 ? "1 connection" : "\(count) connections") + (peer.map { " · \(host($0.remoteIP)):\($0.remotePort)" } ?? ""))
+                            .lineLimit(1).font(.caption).foregroundStyle(.secondary)
+                    }
+                    AppFlags([p])
+                    flaggedAddresses([p])
+                    Spacer()
+                    traffic(Fmt.speed(n?.rateIn ?? 0), Fmt.speed(n?.rateOut ?? 0))
+                }.contentShape(Rectangle()).padding(.vertical, 4)
+            }.buttonStyle(.plain)
+            FlagButton(.app(p.path))
+        }
+    }
+
+    /// Marks an app that's connected to an address the user flagged.
+    @ViewBuilder private func flaggedAddresses(_ processes: [Proc]) -> some View {
+        let ips = Set(processes.flatMap { mon.net[$0.pid]?.conns ?? [] }.map(\.remoteIP)).filter { mon.isFlagged(.address($0)) }.sorted()
+        if let ip = ips.first {
+            let shown = ips.count == 1 ? host(ip) : "\(ips.count) flagged addresses"
+            Text("\(Image(systemName: "flag.fill")) \(shown)")  // a Label would shift the list's separator
+                .font(.caption).lineLimit(1).truncationMode(.middle).foregroundStyle(Color.accentColor)
+                .help("Connected to " + ips.joined(separator: ", ") + ", flagged by you")
+                .accessibilityLabel("Flagged address · " + shown)
+        }
     }
 
     private func traffic(_ down: String, _ up: String) -> some View {
@@ -100,6 +120,7 @@ struct NetView: View {
         let entries = mon.netTotals.filter { matches($0.key) }.sorted {
             $0.value.bytesIn + $0.value.bytesOut > $1.value.bytesIn + $1.value.bytesOut
         }
+        let live = Dictionary(grouping: mon.procs, by: \.path)
         return VStack {
             HStack {
                 Text("Traffic since \(mon.networkSince.formatted(date: .abbreviated, time: .shortened))")
@@ -113,8 +134,10 @@ struct NetView: View {
                 HStack {
                     AppIcon(path: path)
                     Text((path as NSString).lastPathComponent).lineLimit(1).help(path)
+                    AppFlags(live[path] ?? [])
                     Spacer()
                     traffic(Fmt.bytes(t.bytesIn), Fmt.bytes(t.bytesOut))
+                    FlagButton(.app(path))
                 }.padding(.vertical, 4)
             }.overlay { if entries.isEmpty { Text("No matching traffic totals.").foregroundStyle(.secondary) } }
         }
@@ -122,15 +145,19 @@ struct NetView: View {
 
     private var destinations: some View {
         let events = mon.newDests.filter { matches($0.path, $0.ip, $0.port, host($0.ip), $0.proto) }
+        let live = Dictionary(grouping: mon.procs, by: \.path)
         return List(events) { e in
             HStack {
                 Text(e.date.formatted(date: .abbreviated, time: .shortened)).font(.caption).foregroundStyle(.secondary)
                 Text((e.path as NSString).lastPathComponent).lineLimit(1).help(e.path)
+                if mon.isFlagged(.app(e.path)) { FlagButton(.app(e.path)) }
+                AppFlags(live[e.path] ?? [])
                 Spacer()
                 VStack(alignment: .trailing) {
                     Text(host(e.ip) + " · " + e.port).lineLimit(1).truncationMode(.middle)
                     Text(e.ip + " · " + e.proto).font(.caption).foregroundStyle(.secondary)
                 }.textSelection(.enabled)
+                FlagButton(.address(e.ip))
             }.padding(.vertical, 3)
         }.overlay { if events.isEmpty { Text("No matching new destinations.").foregroundStyle(.secondary) } }
     }
@@ -185,6 +212,7 @@ struct ProcessDetailView: View {
                 Button { mon.selectedProcess = nil } label: { Label("Back", systemImage: "chevron.left") }
                     .keyboardShortcut(.cancelAction)
                 Spacer()
+                FlagButton(.app(p.path))
                 if current != nil {
                     if !Killer.isSystem(p) { Button("Quit…") { mon.review([p], force: false) } }
                     Menu("More") { ProcessActions(p: p) }.fixedSize()
@@ -232,7 +260,7 @@ struct ProcessDetailView: View {
 
     @ViewBuilder private func liveInfo(_ p: Proc) -> some View {
         let status = Killer.eligibility(mon.procs, whitelist: mon.whitelist)[p.pid]
-        let flags = Flags.of(p, Flags.Context(procs: mon.procs, net: mon.net, grants: mon.tccGrants))
+        let flags = Flags.of(p, mon.flagContext)
         HStack(spacing: 24) {
             Stat(label: "CPU · per core", value: SortKey.cpu.value(p), hot: false)
             Stat(label: "Memory", value: SortKey.mem.value(p), hot: false)
@@ -277,6 +305,7 @@ struct ProcessDetailView: View {
                 }.textSelection(.enabled)
                 Spacer()
                 Text("↓ \(Fmt.bytes(c.bytesIn))   ↑ \(Fmt.bytes(c.bytesOut))").monospacedDigit()
+                FlagButton(.address(c.remoteIP))
             }
         }
     }
@@ -285,11 +314,14 @@ struct ProcessDetailView: View {
 struct FileRow: View {
     let path: String
     let right: String
+    var app: [Proc]? = nil  // for an executable: its running processes
     var body: some View {
         HStack {
             Text(Fmt.path(path)).lineLimit(1).truncationMode(.head).help(path).textSelection(.enabled)
+            AppFlags(app ?? [])
             Spacer()
             Text(right).monospacedDigit().foregroundStyle(.secondary)
+            FlagButton(app == nil ? .file(path) : .app(path))
             Button { NSWorkspace.shared.selectFile(path, inFileViewerRootedAtPath: "") } label: {
                 Label("Reveal \(Fmt.path(path)) in Finder", systemImage: "magnifyingglass").labelStyle(.iconOnly)
             }.buttonStyle(.borderless)

@@ -48,6 +48,8 @@ struct DestinationBook: Codable {
         }
     }
 
+    func apps(contacting ip: String) -> [String] { entries.filter { $0.value[ip] != nil }.keys.sorted() }
+
     mutating func insert(_ path: String, _ ip: String, at date: Date) -> Bool {
         let fresh = entries[path, default: [:]].updateValue(date, forKey: ip) == nil
         guard fresh else { return false }

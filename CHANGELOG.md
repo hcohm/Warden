@@ -16,13 +16,15 @@ Warden is in **alpha**: anything may still change between releases. The app itse
 - Searchable alerts and saved incidents with time ranges, contributors, free-space readings and folder growth when available. Open an incident from a notification or the free-space chart and inspect a current process from the saved evidence. Mute notifications by category for 15 minutes, an hour or a day.
 - Folder scans now include direct files and support saving a session baseline to compare growth, shrinkage and removals. Incomplete scans report skipped items and skip comparisons.
 - Searchable network activity and destination history. Disk and network totals have independent resets.
+- Flag apps, files, folders, addresses and alerts to find them again in the new Flagged tab. An app and its helpers share one flag. Flagged alerts are kept when you clear the list or pass 300 alerts.
+- Warden’s own flags now appear beside apps in every view. Settings has a switch for each rule and one that limits flags to Review processes and process details.
 - Rule search, an Enforce preview and pause control, startup recovery records, retryable restores and Restore all.
 - Standalone fixture tests and optional offscreen light and dark UI renders. The macOS workflow runs the fixtures, type-checks Swift 6 and verifies signatures, checksums and architectures for all three archives.
 
 ### Changed
 - Start at login and macOS notifications are opt-in through Settings. Warden no longer asks on first launch. Hostname lookups default to off. Notifications hide app names, paths and destinations by default.
 - Alert thresholds use decimal GB. A zero threshold disables an alert. Write and upload settings share a clearly labeled interval.
-- Purge is now Review processes. Selection tools replace prior choices. Only visible checked rows are reviewed. Root and other users require opt-in. Permissions alone do not count as attention flags.
+- Purge is now Review processes. Selection tools replace prior choices. Only visible checked rows are reviewed. Root and other users require opt-in. Permissions do not count as attention flags unless you turn them on in Settings. Apps you flagged always count.
 - Stop autostart can disable future starts without quitting. Block and Enforce request normal quits without automatic force escalation. Persistent changes use detected launch jobs with a known prior state.
 - Local data controls separate alerts, logs, learned addresses and free-space history. The destination list ages out older addresses individually. The free-space graph survives restarts and shows gaps and the observed time span.
 

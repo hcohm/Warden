@@ -183,5 +183,7 @@ private func sampleMonitor() -> Monitor {
     let earlier = mon.incident(.write, from: now.addingTimeInterval(-780), to: now.addingTimeInterval(-180), subject: studio.path)
     mon.raise("Copper Studio wrote 3.2 GB in 10 minutes", "Large files were observed in Movies/Exports.", incident: earlier)
     mon.raise("Free space dropped 6 GB in 10 minutes", "74 GB free. Copper Studio wrote 5.4 GB.", incident: incident)
+    mon.accountNet([:], mon.newDests, at: now)
+    mon.flagged = [.alert(mon.alerts[0]), .address("203.0.113.12"), .file(folder), .app(studio.path), .app("/Applications/Lantern.app")]
     return mon
 }

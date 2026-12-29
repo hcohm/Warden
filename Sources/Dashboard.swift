@@ -120,14 +120,18 @@ struct Dashboard: View {
             ScrollView {
                 LazyVStack(spacing: 0) {
                     ForEach(rows) { p in
-                        Button { InspectorController.shared.open(.live, process: p) } label: {
-                            HStack {
-                                AppIcon(path: p.appKey)
-                                Text(p.displayName).lineLimit(1).truncationMode(.middle)
-                                Spacer()
-                                Text(sort.value(p)).monospacedDigit().foregroundStyle(.secondary).fixedSize()
-                            }.padding(.vertical, 7).contentShape(Rectangle())
-                        }.buttonStyle(.plain).help("PID \(String(p.pid)) · \(p.path)")
+                        HStack {
+                            Button { InspectorController.shared.open(.live, process: p) } label: {
+                                HStack {
+                                    AppIcon(path: p.appKey)
+                                    Text(p.displayName).lineLimit(1).truncationMode(.middle)
+                                    AppFlags([p])
+                                    Spacer()
+                                    Text(sort.value(p)).monospacedDigit().foregroundStyle(.secondary).fixedSize()
+                                }.padding(.vertical, 7).contentShape(Rectangle())
+                            }.buttonStyle(.plain).help("PID \(String(p.pid)) · \(p.path)")
+                            FlagButton(.app(p.path))
+                        }
                     }
                 }
             }
@@ -141,17 +145,20 @@ struct Dashboard: View {
             }
             Divider()
             if let alert = mon.alerts.first {
-                Button { InspectorController.shared.open(.alerts, alert: alert.id) } label: {
-                    HStack {
-                        Image(systemName: alert.incident?.kind.icon ?? "bell")
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(alert.title).fontWeight(.medium).lineLimit(2)
-                            Text(alert.date.formatted(date: .abbreviated, time: .shortened)).font(.caption).foregroundStyle(.secondary)
-                        }
-                        Spacer()
-                        Image(systemName: "chevron.right").foregroundStyle(.secondary)
-                    }.contentShape(Rectangle())
-                }.buttonStyle(.plain)
+                HStack {
+                    Button { InspectorController.shared.open(.alerts, alert: alert.id) } label: {
+                        HStack {
+                            Image(systemName: alert.incident?.kind.icon ?? "bell")
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(alert.title).fontWeight(.medium).lineLimit(2)
+                                Text(alert.date.formatted(date: .abbreviated, time: .shortened)).font(.caption).foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            Image(systemName: "chevron.right").foregroundStyle(.secondary)
+                        }.contentShape(Rectangle())
+                    }.buttonStyle(.plain)
+                    FlagButton(.alert(alert))
+                }
             }
             HStack {
                 Button("Open Inspector") { InspectorController.shared.open(.live) }

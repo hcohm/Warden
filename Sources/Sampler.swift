@@ -26,8 +26,9 @@ struct Proc: Identifiable {
     var key: String { "\(pid)@\(start):\(uid):\(path)" }
     var appKey: String { bundlePath ?? path }
     var name: String { (path as NSString).lastPathComponent }
+    var bundlePath: String? { Self.bundle(of: path) }
     /// Outermost bundle: "/Applications/Foo.app/.../Bar.app/x" -> "/Applications/Foo.app"
-    var bundlePath: String? {
+    static func bundle(of path: String) -> String? {
         guard let r = path.range(of: ".app/") else { return nil }
         return String(path[..<r.lowerBound]) + ".app"
     }

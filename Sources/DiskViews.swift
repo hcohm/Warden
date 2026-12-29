@@ -6,7 +6,7 @@ private func revealInFinder(_ path: String) {
     NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: path)])
 }
 
-private struct RevealButton: View {
+struct RevealButton: View {
     let path: String
     var body: some View {
         Button { revealInFinder(path) } label: { Image(systemName: "magnifyingglass") }
@@ -206,6 +206,7 @@ private struct GrowingFolders: View {
                         .buttonStyle(.plain)
                         .help("Scan \(f.folder)\n\(writerSummary(f))")
                         Text(Fmt.signed(f.bytes)).monospacedDigit()
+                        FlagButton(.file(f.folder))
                         RevealButton(path: f.folder)
                     }
                 }
@@ -254,11 +255,13 @@ private struct TopWriters: View {
                     HStack {
                         AppIcon(path: path)
                         Text((path as NSString).lastPathComponent).lineLimit(1).help(path)
+                        AppFlags(matches)
                         Spacer()
                         if matches.count == 1, let p = matches.first {
                             Button("Inspect live process") { mon.inspect(p) }.buttonStyle(.link)
                         }
                         Text(Fmt.bytes(bytes)).monospacedDigit().frame(minWidth: 88, alignment: .trailing)
+                        FlagButton(.app(path))
                         RevealButton(path: path)
                     }
                 }
@@ -375,6 +378,7 @@ private struct FolderBrowser: View {
                         .frame(width: 64).accessibilityHidden(true)
                     Text(row.removed ? "Removed" : Fmt.bytes(row.bytes)).monospacedDigit()
                         .frame(minWidth: 94, alignment: .trailing)
+                    FlagButton(.file(row.path))
                     RevealButton(path: row.path).disabled(row.removed)
                 }
             }

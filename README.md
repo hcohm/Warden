@@ -22,6 +22,7 @@ Three numbers can tell different stories. An app might write 8 GB of temporary d
 - **Process details** shows the owner, PID, start time, executable, protection status and flags. The app and its helpers share ten-minute trends for CPU, memory, writes, downloads and uploads. The selected process has its own writable files, attributed growth and connections. If it exits, the view becomes read-only even if another process gets its PID.
 - **Disk** shows free space and an estimate of purgeable storage. Choose the past hour or day on the free-space graph. The change label uses the actual time observed and the chart breaks at gaps. Select a growing folder to scan it. **Disk writes** ranks executable paths since the last disk reset.
 - **Network** groups active connections by app. Search by app, address, port or resolved hostname. **Since reset** shows totals by executable. **Destinations** records newly observed external IP addresses for each executable, including the port and protocol seen. The first successful sample after installation or forgetting destinations establishes a baseline. An address can appear again if Warden has aged it out of the history. Warden monitors connections and cannot block network traffic.
+- **Flagged** lists what you marked to find again. Click the flag beside an app, file, folder, address or alert, and click it again to remove it. An app and its helpers share one flag. **Network** marks apps connected to an address you flagged. Flags follow a path, so flag an app again if it moves.
 
 ### Compare folder sizes
 
@@ -50,11 +51,11 @@ The thresholds use decimal GB. Alerts appear in Warden even when macOS notificat
 
 ### Local data
 
-Warden keeps up to 300 alerts, 500 destination events, 20,000 learned addresses (up to 2,000 per executable), 500 executable paths per totals list and 24 hours of free-space history. App trends stay in memory for up to ten minutes. Alerts, paths and addresses can contain private information even when notification previews are hidden.
+Warden keeps your flags, up to 300 alerts plus any you flagged, 500 destination events, 20,000 learned addresses (up to 2,000 per executable), 500 executable paths per totals list and 24 hours of free-space history. App trends stay in memory for up to ten minutes. Alerts, paths and addresses can contain private information even when notification previews are hidden.
 
 - **Disk → Reset disk totals** and **Network → Since reset → Reset traffic** act independently. Neither resets rolling alert windows. A reading that spans a reset is excluded from the new total because Warden cannot split that interval exactly.
-- **Alerts → Clear list** removes the timeline and saved incidents. **Settings → Local data** has separate controls for forgetting destinations, clearing free-space readings and deleting the two rotating log files. Forgetting destinations starts a new learning pass.
-- Warden stores history in `state.json` and startup recovery records in `rules.json`, both in `~/Library/Application Support/Warden/`. Logs use `~/Library/Logs/Warden.log` and `Warden.log.1`.
+- **Alerts → Clear list** removes the timeline and saved incidents except alerts you flagged. **Settings → Local data** has separate controls for forgetting destinations, clearing free-space readings and deleting the two rotating log files. Forgetting destinations starts a new learning pass.
+- Warden stores history and flags in `state.json` and startup recovery records in `rules.json`, both in `~/Library/Application Support/Warden/`. Logs use `~/Library/Logs/Warden.log` and `Warden.log.1`.
 
 ## Process controls
 
@@ -66,7 +67,9 @@ Open **Review processes** to select multiple processes. Nothing is selected init
 
 For one process, open the **⋯** menu in Live or **More** in its details. You can also copy the path, reveal it in Finder, protect the app, or review startup actions. Protection applies to bulk selection and automatic actions. An explicit individual quit can still affect a protected or system process. Stopping a system process can end your login session.
 
-**Flags are clues.** Unverified signatures, missing executables, unusual locations, leftover helpers and updaters can merit a closer look. **Quiet now** describes the latest reading of a process that started over three days ago. Root ownership, listening ports and privacy grants are displayed separately and do not by themselves qualify for **Select flagged**. Open the process for explanations.
+**Warden’s flags are clues.** Unverified signatures, missing executables, unusual or hidden locations, leftover helpers and updaters can merit a closer look. **Quiet now** describes the latest reading of a process that started over three days ago. Flags appear beside apps in every view. Open the process for explanations.
+
+Choose what Warden flags in **Settings → Flags**. Root ownership, listening ports and privacy grants are off by default and still appear in process details. Turn off **Show Warden’s flags in all views** to keep its flags to Review processes and process details. Warden flags macOS’s own processes only in their details. **Select flagged** picks what Warden flags and apps you flagged yourself.
 
 ### Rules
 

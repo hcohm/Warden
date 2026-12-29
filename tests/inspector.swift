@@ -30,7 +30,7 @@ func testInspector() {
           "group pin respects filtering and does not recreate missing processes")
     let attention = Flag(kind: .suspicious, label: "Fixture", why: "")
     let rows = [ReviewRow(candidate: .init(proc: one, group: .apps), flags: [attention]),
-                ReviewRow(candidate: .init(proc: helper, group: .background), flags: [.init(kind: .permission, label: "Camera", why: "")]),
+                ReviewRow(candidate: .init(proc: helper, group: .background), flags: [.init(kind: .permission, label: "Camera", why: "", counts: false)]),
                 ReviewRow(candidate: .init(proc: other, group: .privileged), flags: [attention])]
     let checked = Set(rows.map(\.id))
     let visible = ReviewRow.visible(rows, attentionOnly: true, includeOthers: false)
@@ -117,4 +117,55 @@ func testInspector() {
     var book = DestinationBook()
     for i in 0...2000 { _ = book.insert(path, String(i), at: now.addingTimeInterval(Double(i))) }
     check(!book.insert(path, "1999", at: now) && book.addressCount == 2000, "address limit preserves recent destinations")
+    testFlags(app: one, helper: helper, other: other)
+}
+
+@MainActor
+private func testFlags(app: Proc, helper: Proc, other: Proc) {
+    let mon = Monitor(preview: true)
+    let now = Date()
+    mon.toggleFlag(.app(helper.path))
+    check(mon.isFlagged(.app(app.path)) && mon.isFlagged(.file(app.appKey)) && !mon.isFlagged(.app(other.path)),
+          "one flag covers an app, its helpers and its bundle on disk")
+    check(mon.flags(app).first?.kind == .user &&
+          ReviewRow(candidate: .init(proc: app, group: .apps), flags: mon.flags(app)).attention.first?.kind == .user,
+          "Select flagged includes apps the user flagged")
+    mon.toggleFlag(.file(app.path))
+    mon.toggleFlag(.file(app.path))
+    check(mon.flagged.count == 1, "flagging again removes only that flag")
+
+    let tool = Proc(pid: 90010, ppid: 1, uid: 0, cpu: 0, rss: 0, start: "four", path: "/opt/.tools/daemon", signed: false)
+    let twin = Proc(pid: 90011, ppid: 1, uid: 0, cpu: 0, rss: 0, start: "four", path: tool.path, signed: false)
+    let system = Proc(pid: 90012, ppid: 1, uid: 0, cpu: 0, rss: 0, start: "four", path: "/usr/libexec/softwareupdated")
+    check(mon.attention([tool, twin]).map(\.label) == ["Unsigned", "Hidden folder"],
+          "permissions are not flagged by default and shared flags appear once")
+    check(mon.attention([system]).isEmpty && Flags.of(system, mon.flagContext).contains { $0.label == "Updater" },
+          "macOS processes keep their explanations but are not flagged in lists")
+    // Registered defaults stay in memory, so this leaves no preference file behind.
+    let rules: [Flags.Rule] = [.unsigned, .root]
+    UserDefaults.standard.register(defaults: [rules[0].key: false, rules[1].key: true])
+    check(mon.attention([tool]).map(\.label) == ["Hidden folder", "Root"] &&
+          Flags.of(tool, mon.flagContext).contains { $0.label == "Unsigned" },
+          "settings choose what counts as a flag while details still list everything")
+    UserDefaults.standard.register(defaults: Dictionary(uniqueKeysWithValues: rules.map { ($0.key, $0.byDefault) }))
+
+    mon.accountNet([:], [NetEvent(date: now, path: app.path, ip: "203.0.113.9", port: "443", proto: "tcp4")], at: now)
+    check(mon.apps(contacting: "203.0.113.9") == [app.path] && mon.apps(contacting: "203.0.113.8").isEmpty,
+          "a flagged address can name the apps that used it")
+    mon.raise("Keep", "")
+    let kept = mon.alerts[0]
+    mon.toggleFlag(.alert(kept))
+    for i in 0...300 { mon.raise("Test", String(i)) }
+    check(mon.alerts.count == 301 && mon.alerts.last?.id == kept.id, "a flagged alert outlives the 300-alert limit")
+    do {
+        let restored = Monitor(preview: true)
+        restored.restore(try JSONDecoder().decode(Monitor.Saved.self, from: JSONEncoder().encode(mon.checkpoint())))
+        check(restored.flagged.map(\.id) == mon.flagged.map(\.id) && restored.alerts.last?.id == kept.id,
+              "flags and flagged alerts survive restart")
+    } catch { check(false, "flag checkpoint: \(error)") }
+    mon.clearAlerts()
+    check(mon.alerts.map(\.id) == [kept.id] && mon.unseen == 0, "clearing the list keeps flagged alerts")
+    mon.toggleFlag(.alert(kept))
+    mon.clearAlerts()
+    check(mon.alerts.isEmpty, "an alert can be cleared once its flag is removed")
 }

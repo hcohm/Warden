@@ -79,13 +79,13 @@ struct RulesView: View {
         }
     }
 
-    private var enforcement: some View {
+    @ViewBuilder private var enforcement: some View {
         let gui = Killer.guiAppPids()
         let apps = mon.procs.filter { $0.uid == getuid() && gui.contains($0.pid) }
             .sorted { $0.displayName.localizedCaseInsensitiveCompare($1.displayName) == .orderedAscending }
         let status = Killer.eligibility(mon.procs, whitelist: mon.whitelist)
         let affected = apps.filter { status[$0.pid] == .eligible }
-        return VStack(alignment: .leading, spacing: 8) {
+        VStack(alignment: .leading, spacing: 8) {
             HStack {
                 Label(enforce ? "Enforce is active" : "Enforce is off", systemImage: enforce ? "shield.fill" : "shield")
                     .font(.headline)
@@ -102,16 +102,19 @@ struct RulesView: View {
             }
             Text("Applies to newly launched apps only. A Block rule is independent and can also affect helpers. Neither forces a quit.")
                 .font(.callout).foregroundStyle(.secondary)
-            DisclosureGroup("Preview · \(affected.count) of \(apps.count) apps would receive a quit request on relaunch", isExpanded: $previewOpen) {
-                ForEach(apps, id: \.key) { p in
-                    HStack {
-                        Text(p.displayName).lineLimit(1)
-                        Spacer()
-                        Text((status[p.pid] ?? .unknown).rawValue).foregroundStyle(.secondary)
-                    }.padding(.vertical, 2)
-                }
-            }
         }.padding(.vertical, 6)
+        // Its own row, because a list can't open a group nested inside one.
+        DisclosureGroup("Preview · \(affected.count) of \(apps.count) apps would receive a quit request on relaunch", isExpanded: $previewOpen) {
+            ForEach(apps, id: \.key) { p in
+                HStack {
+                    Text(p.displayName).lineLimit(1)
+                    AppFlags([p])
+                    Spacer()
+                    Text((status[p.pid] ?? .unknown).rawValue).foregroundStyle(.secondary)
+                    FlagButton(.app(p.path))
+                }.padding(.vertical, 2)
+            }
+        }
     }
 
     private var editor: some View {
@@ -168,12 +171,10 @@ struct RulesView: View {
                     Label(message, systemImage: "exclamationmark.triangle").font(.callout).foregroundStyle(.orange)
                 }
                 if !entry.jobs.isEmpty {
-                    DisclosureGroup("\(entry.jobs.count) saved launch \(entry.jobs.count == 1 ? "job" : "jobs")") {
-                        ForEach(entry.jobs, id: \.self) { job in
-                            Text(job).font(.caption.monospaced()).textSelection(.enabled)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                        }
-                    }.font(.caption)
+                    Text("\(entry.jobs.count) saved launch \(entry.jobs.count == 1 ? "job" : "jobs")").font(.caption)
+                    ForEach(entry.jobs, id: \.self) { job in
+                        Text(job).font(.caption.monospaced()).foregroundStyle(.secondary).textSelection(.enabled)
+                    }
                 }
             }
             Spacer()

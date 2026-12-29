@@ -51,7 +51,7 @@ struct FileTouch: Identifiable, Sendable {
     let path: String
     let bytes: Int64
     let events: Int
-    var id: String { path }
+    var id: String { "growth " + path }  // process details list the same path under open files
 }
 
 struct FileSnapshot: Sendable {

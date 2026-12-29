@@ -133,7 +133,7 @@ struct LiveView: View {
                 Text("CPU %").frame(width: 74, alignment: .trailing).help("100% is one CPU core")
                 Text("Memory").frame(width: 85, alignment: .trailing)
                 Text("Writes/s").frame(width: 105, alignment: .trailing)
-                Color.clear.frame(width: 20, height: 1)
+                Color.clear.frame(width: 48, height: 1)
             }.font(.caption.weight(.medium)).foregroundStyle(.secondary).padding(.horizontal, 10)
             ScrollView {
                 LazyVStack(spacing: 0) {
@@ -177,12 +177,14 @@ struct LiveView: View {
                         AppIcon(path: g.id)
                         Text(g.name).fontWeight(.medium).lineLimit(1)
                         Text("\(g.members.count)").foregroundStyle(.secondary)
+                        AppFlags(g.members)
                         Spacer()
                         Text(String(format: "%.1f%%", g.cpu)).frame(width: 74, alignment: .trailing)
                         Text(Fmt.bytes(g.memory)).frame(width: 85, alignment: .trailing)
                         Text(g.metric(.write) < 0 ? "Unavailable" : Fmt.speed(g.writes)).frame(width: 105, alignment: .trailing)
                     }.monospacedDigit().contentShape(Rectangle())
                 }.buttonStyle(.plain)
+                FlagButton(.app(g.id))
                 PinButton(app: g.id).labelStyle(.iconOnly).buttonStyle(.borderless).frame(width: 20)
             }.padding(10)
             Divider()
@@ -201,6 +203,7 @@ struct LiveView: View {
                             Text("PID \(String(p.pid)) · \(p.owner)" + (p.verifying ? " · Verifying" : Killer.matches(p, mon.whitelist) ? " · Protected" : ""))
                                 .font(.caption).foregroundStyle(.secondary)
                         }
+                        AppFlags([p])
                         Spacer()
                         Text(SortKey.cpu.value(p)).frame(width: 74, alignment: .trailing)
                         Text(SortKey.mem.value(p)).frame(width: 85, alignment: .trailing)
@@ -208,6 +211,7 @@ struct LiveView: View {
                             .foregroundStyle(p.written == nil ? .secondary : .primary)
                     }.monospacedDigit().contentShape(Rectangle())
                 }.buttonStyle(.plain).help(p.path)
+                FlagButton(.app(p.path))
                 ProcessMenu(p: p).frame(width: 20)
             }.padding(.horizontal, 10).padding(.vertical, 6)
             .contextMenu { ProcessActions(p: p) }
@@ -245,7 +249,9 @@ struct ProcessActions: View {
     let p: Proc
     var body: some View {
         let current = mon.procs.first { $0.key == p.key }
+        let flag = UserFlag.app(p.path)
         Button("Details") { mon.inspect(p) }
+        Button(mon.isFlagged(flag) ? "Remove flag" : "Flag app") { mon.toggleFlag(flag) }
         PinButton(app: p.appKey)
         Button("Reveal in Finder") { NSWorkspace.shared.selectFile(p.appKey, inFileViewerRootedAtPath: "") }
         Button("Copy path") { NSPasteboard.general.clearContents(); NSPasteboard.general.setString(p.path, forType: .string) }
@@ -272,7 +278,7 @@ struct ReviewRow: Identifiable {
     let flags: [Flag]
     var id: String { candidate.id }
     var proc: Proc { candidate.proc }
-    var attention: [Flag] { flags.filter { $0.kind != .permission } }
+    var attention: [Flag] { flags.filter(\.counts) }
 
     static func visible(_ rows: [ReviewRow], attentionOnly: Bool, includeOthers: Bool) -> [ReviewRow] {
         rows.filter { (includeOthers || $0.proc.uid == getuid()) && (!attentionOnly || !$0.attention.isEmpty) }
@@ -292,9 +298,8 @@ struct PurgeView: View {
 
     private var rows: [ReviewRow] {
         guard !mon.protectionUnavailable else { return [] }
-        let ctx = Flags.Context(procs: mon.procs, net: mon.net, grants: mon.tccGrants)
         let candidates = Killer.candidates(mon.procs, whitelist: mon.whitelist, guiApps: Killer.guiAppPids())
-        let items = candidates.map { ReviewRow(candidate: $0, flags: Flags.of($0.proc, ctx)) }
+        let items = candidates.map { ReviewRow(candidate: $0, flags: mon.flags($0.proc)) }
         return ReviewRow.visible(items, attentionOnly: filters.attentionOnly, includeOthers: filters.includeOthers).sorted { a, b in
             switch sort {
             case .flags: return (a.attention.count, a.proc.rss) > (b.attention.count, b.proc.rss)
@@ -359,7 +364,7 @@ struct PurgeView: View {
 
     func reviewRow(_ item: ReviewRow) -> some View {
         let p = item.proc
-        let grants = item.flags.count - item.attention.count
+        let grants = item.flags.filter { $0.kind == .permission && !$0.counts }.count
         return VStack(spacing: 0) {
             HStack {
                 Toggle("Select \(p.displayName), PID \(String(p.pid))", isOn: Binding(get: { filters.checked.contains(p.key) }, set: {
@@ -395,20 +400,32 @@ struct PurgeView: View {
         mon.review(list, force: force, bulk: true) { filters.checked = [] }
     }
 }
-/// Up to three flag chips, coloured by kind, explanation on hover.
+/// The first few flags as chips, coloured by kind, explanation on hover.
 struct FlagChips: View {
     let flags: [Flag]
-    static func color(_ k: Flag.Kind) -> Color { k == .suspicious ? .red : k == .bloat ? .orange : .purple }
+    var limit = 3
+    static func color(_ k: Flag.Kind) -> Color {
+        switch k {
+        case .user: .accentColor
+        case .suspicious: .red
+        case .bloat: .orange
+        case .permission: .purple
+        }
+    }
     var body: some View {
+        let sorted = flags.sorted { $0.kind.rawValue < $1.kind.rawValue }
         HStack(spacing: 3) {
-            ForEach(flags.sorted { $0.kind.rawValue < $1.kind.rawValue }.prefix(3)) { f in
+            ForEach(sorted.prefix(limit)) { f in
                 Text(f.label).font(.caption2).lineLimit(1)
                     .padding(.horizontal, 5).padding(.vertical, 1)
                     .background(Capsule().fill(Self.color(f.kind).opacity(0.18)))
                     .foregroundStyle(Self.color(f.kind))
                     .help(f.why)
             }
-            if flags.count > 3 { Text("+\(flags.count - 3)").font(.caption2).foregroundStyle(.secondary) }
+            if sorted.count > limit {
+                Text("+\(sorted.count - limit)").font(.caption2).foregroundStyle(.secondary)
+                    .help(sorted.dropFirst(limit).map(\.label).joined(separator: ", "))
+            }
         }
     }
 }

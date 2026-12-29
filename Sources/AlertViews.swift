@@ -18,34 +18,37 @@ struct AlertsView: View {
                         .disabled(!FileManager.default.fileExists(atPath: mon.logURL.path))
                     Button("Clear list…") {
                         mon.confirm = ConfirmRequest(title: "Clear alerts and saved incidents?",
-                            message: "This clears the timeline. Local log files are kept. Manage logs in Settings.",
+                            message: "This clears the timeline except alerts you flagged. Local log files are kept. Manage logs in Settings.",
                             button: "Clear alerts", action: mon.clearAlerts)
-                    }.disabled(mon.alerts.isEmpty)
+                    }.disabled(mon.alerts.allSatisfy { mon.isFlagged(.alert($0)) })
                 }
                 if results.isEmpty {
                     ContentUnavailableView(mon.alerts.isEmpty ? "No alerts yet" : "No matching alerts",
                         systemImage: "bell", description: Text("Disk, network and process events appear here."))
                 } else {
                     List(results) { a in
-                        Button { mon.selectedAlertID = a.id } label: {
-                            HStack(alignment: .top, spacing: 12) {
-                                Image(systemName: a.incident?.kind.icon ?? "clock.arrow.circlepath")
-                                    .foregroundStyle(Color.accentColor).frame(width: 20)
-                                VStack(alignment: .leading, spacing: 5) {
-                                    HStack {
-                                        Text(a.title).fontWeight(.semibold)
-                                        Spacer()
-                                        Text(a.date.formatted(date: .abbreviated, time: .shortened)).font(.caption).foregroundStyle(.secondary)
+                        HStack(alignment: .top) {
+                            Button { mon.selectedAlertID = a.id } label: {
+                                HStack(alignment: .top, spacing: 12) {
+                                    Image(systemName: a.incident?.kind.icon ?? "clock.arrow.circlepath")
+                                        .foregroundStyle(Color.accentColor).frame(width: 20)
+                                    VStack(alignment: .leading, spacing: 5) {
+                                        HStack {
+                                            Text(a.title).fontWeight(.semibold)
+                                            Spacer()
+                                            Text(a.date.formatted(date: .abbreviated, time: .shortened)).font(.caption).foregroundStyle(.secondary)
+                                        }
+                                        Text(a.body).font(.callout).foregroundStyle(.secondary).lineLimit(2)
+                                        if let event = a.incident {
+                                            Text(mon.muted(event.kind) ? "Inspect · Notifications muted" : "Inspect incident")
+                                                .font(.caption.weight(.medium)).foregroundStyle(Color.accentColor)
+                                        }
                                     }
-                                    Text(a.body).font(.callout).foregroundStyle(.secondary).lineLimit(2)
-                                    if let event = a.incident {
-                                        Text(mon.muted(event.kind) ? "Inspect · Notifications muted" : "Inspect incident")
-                                            .font(.caption.weight(.medium)).foregroundStyle(Color.accentColor)
-                                    }
-                                }
-                                Image(systemName: "chevron.right").foregroundStyle(.secondary)
-                            }.contentShape(Rectangle()).padding(.vertical, 7)
-                        }.buttonStyle(.plain)
+                                    Image(systemName: "chevron.right").foregroundStyle(.secondary)
+                                }.contentShape(Rectangle()).padding(.vertical, 7)
+                            }.buttonStyle(.plain)
+                            FlagButton(.alert(a)).padding(.top, 7)
+                        }
                     }.listStyle(.inset)
                 }
             }.padding(18)
@@ -65,6 +68,7 @@ struct IncidentDetail: View {
                         Label(mon.alertSearch.isEmpty ? "All alerts" : "Search results", systemImage: "chevron.left")
                     }.keyboardShortcut(.cancelAction)
                     Spacer()
+                    FlagButton(.alert(alert))
                     if let kind = alert.incident?.kind {
                         Menu(mon.muted(kind) ? "Notifications muted" : "Mute notifications…") {
                             Text(kind.rawValue + " · all apps")
@@ -104,9 +108,10 @@ struct IncidentDetail: View {
         if !event.contributors.isEmpty {
             Text(event.kind == .upload ? "Uploads by executable" : "Physical writes by executable").font(.headline)
             ForEach(event.contributors, id: \.path) { row in
+                let live = current[row.path] ?? []
                 HStack(spacing: 12) {
-                    FileRow(path: row.path, right: Fmt.bytes(row.bytes))
-                    inspect(current[row.path] ?? [])
+                    FileRow(path: row.path, right: Fmt.bytes(row.bytes), app: live)
+                    InspectLive(instances: live)
                 }
             }
         }
@@ -124,15 +129,21 @@ struct IncidentDetail: View {
             }
         }
         if let path = event.subject, !event.contributors.contains(where: { $0.path == path }) {
+            let live = current[path] ?? []
             Divider()
             HStack(spacing: 12) {
-                FileRow(path: path, right: "")
-                inspect(current[path] ?? [])
+                FileRow(path: path, right: "", app: live)
+                InspectLive(instances: live)
             }
         }
     }
+}
 
-    @ViewBuilder private func inspect(_ instances: [Proc]) -> some View {
+/// Opens what's running now behind saved evidence or a flag.
+struct InspectLive: View {
+    @EnvironmentObject var mon: Monitor
+    let instances: [Proc]
+    var body: some View {
         if instances.isEmpty {
             Text("No live instance").foregroundStyle(.secondary)
         } else if instances.count == 1, let p = instances.first {
@@ -193,6 +204,7 @@ struct SettingsView: View {
                     }
                 }
             }
+            FlagSettings()
             Section("Notifications") {
                 HStack {
                     Text(notice == .notDetermined ? "Get alerts when Warden is in the menu bar." : notice == .denied ? "Notifications are disabled." : "Notifications are allowed.")
@@ -219,10 +231,10 @@ struct SettingsView: View {
                     .foregroundStyle(.secondary)
             }
             Section("Local data") {
-                Text("Keeps up to 300 alerts, 500 destination events, 20,000 learned addresses, 500 executables per totals list, 24 hours of free space and two rotating logs. App trends stay in memory for 10 minutes.")
+                Text("Keeps up to 300 alerts plus any you flag, 500 destination events, 20,000 learned addresses, 500 executables per totals list, 24 hours of free space and two rotating logs. App trends stay in memory for 10 minutes.")
                 HStack {
                     Button("Forget destinations…") {
-                        mon.confirm = ConfirmRequest(title: "Forget destination history?", message: "Clears learned addresses and the event list. The next sample will establish a new baseline. Existing alerts and log files are retained.",
+                        mon.confirm = ConfirmRequest(title: "Forget destination history?", message: "Clears learned addresses and the event list. The next sample will establish a new baseline. Existing alerts, flags and log files are retained.",
                             button: "Forget", action: mon.forgetDestinations)
                     }
                     Button("Delete logs…") {
