@@ -7,9 +7,9 @@
   <key>CFBundleDisplayName</key><string>Warden</string>
   <key>CFBundleExecutable</key><string>Warden</string>
   <key>CFBundlePackageType</key><string>APPL</string>
-  <key>CFBundleShortVersionString</key><string>0.2.0</string>
-  <key>WardenVersion</key><string>0.2.0-alpha.1</string>
-  <key>CFBundleVersion</key><string>4</string>
+  <key>CFBundleShortVersionString</key><string>0.3.0</string>
+  <key>WardenVersion</key><string>0.3.0-alpha.1</string>
+  <key>CFBundleVersion</key><string>5</string>
   <key>LSMinimumSystemVersion</key><string>14.0</string>
   <key>LSUIElement</key><true/>
   <key>NSAppleEventsUsageDescription</key><string>Warden may request administrator approval when you change system startup jobs or stop processes owned by other users.</string>

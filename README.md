@@ -2,7 +2,7 @@
 
 **See what’s using your Mac, where disk space went, and which apps are talking to the network.** Warden is a native macOS menu bar monitor with a resizable Inspector for investigating alerts and managing processes.
 
-> **Alpha software.** This guide describes the unreleased source. Earlier [releases](https://github.com/hcohm/Warden/releases) have different controls and defaults. In particular, older versions can force-quit apps automatically. See the [changelog](CHANGELOG.md).
+> **Alpha software.** This guide describes 0.3.0-alpha.1. Earlier [releases](https://github.com/hcohm/Warden/releases) have different controls and defaults. In particular, they can force-quit apps automatically. See the [changelog](CHANGELOG.md).
 
 Warden runs on Apple Silicon and Intel Macs with macOS 14 Sonoma or later. It has no third-party dependencies, accounts or telemetry. History stays on your Mac. Warden contacts GitHub only when you check for updates. Optional reverse DNS sends address lookups to your system resolver and is off by default.
 
@@ -107,7 +107,7 @@ Warden checks each download against the checksum GitHub publishes for it. Withou
 
 ### Build from source
 
-To try the unreleased source, install Xcode or the Command Line Tools. From the repository root, build without replacing an installed copy.
+Install Xcode or the Command Line Tools. From the repository root, build without replacing an installed copy.
 
 ```sh
 ./build.sh --no-install

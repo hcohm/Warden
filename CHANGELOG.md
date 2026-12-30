@@ -9,6 +9,8 @@ Warden is in **alpha**: anything may still change between releases. Settings sho
 
 ## [Unreleased]
 
+## [0.3.0-alpha.1] - 2026-12-30
+
 ### Added
 - Resizable menu bar dashboard with a scrolling process list and the latest alert. It remembers its size, position and sort order.
 - Separate resizable Inspector for Live, Disk, Network, Alerts, Review processes, Rules and Settings.
@@ -100,7 +102,8 @@ Warden is in **alpha**: anything may still change between releases. Settings sho
 - Start at login (asked on first run), single-instance guard, hardened runtime.
 - Universal (Apple Silicon + Intel) builds and a test suite.
 
-[Unreleased]: https://github.com/hcohm/Warden/compare/v0.2.0-alpha.1...HEAD
+[Unreleased]: https://github.com/hcohm/Warden/compare/v0.3.0-alpha.1...HEAD
+[0.3.0-alpha.1]: https://github.com/hcohm/Warden/compare/v0.2.0-alpha.1...v0.3.0-alpha.1
 [0.2.0-alpha.1]: https://github.com/hcohm/Warden/compare/v0.1.0-alpha.2...v0.2.0-alpha.1
 [0.1.0-alpha.2]: https://github.com/hcohm/Warden/compare/v0.1.0-alpha.1...v0.1.0-alpha.2
 [0.1.0-alpha.1]: https://github.com/hcohm/Warden/tree/v0.1.0-alpha.1
