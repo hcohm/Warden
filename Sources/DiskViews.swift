@@ -9,7 +9,7 @@ private func revealInFinder(_ path: String) {
 struct RevealButton: View {
     let path: String
     var body: some View {
-        Button { revealInFinder(path) } label: { Image(systemName: "magnifyingglass") }
+        Button { revealInFinder(path) } label: { Symbol("magnifyingglass") }
             .buttonStyle(.borderless)
             .help("Reveal in Finder")
             .accessibilityLabel("Reveal \(Fmt.path(path)) in Finder")
@@ -138,7 +138,7 @@ private struct FreeSpaceView: View, Equatable {
                 .accessibilityLabel("Free space in gigabytes")
                 if let latest = visible.first {
                     HStack {
-                        Image(systemName: "exclamationmark.circle.fill").foregroundStyle(.orange)
+                        Symbol("exclamationmark.circle.fill").foregroundStyle(.orange)
                             .accessibilityHidden(true)
                         Button(latest.label) { openIncident(latest.id) }
                             .buttonStyle(.link).lineLimit(1)
@@ -224,7 +224,6 @@ private struct GrowingFolders: View {
 
 private struct TopWriters: View {
     @EnvironmentObject var mon: Monitor
-    @State private var confirming = false
     @State private var expanded = false
 
     var body: some View {
@@ -239,14 +238,10 @@ private struct TopWriters: View {
                     Button(expanded ? "Show fewer" : "Show all \(totals.count)") { expanded.toggle() }
                         .buttonStyle(.link)
                 }
-                Button("Reset disk totals…") { confirming = true }
-                    .disabled(totals.isEmpty)
-                    .confirmationDialog("Reset disk write totals?", isPresented: $confirming) {
-                        Button("Reset disk totals", role: .destructive) { mon.resetDiskTotals() }
-                        Button("Cancel", role: .cancel) {}
-                    } message: {
-                        Text("Network totals, alerts and rolling alert windows will be kept.")
-                    }
+                Button("Reset disk totals…") {
+                    mon.confirm = ConfirmRequest(title: "Reset disk write totals?", message: "Network totals, alerts and rolling alert windows are kept.",
+                                                 button: "Reset disk totals", action: mon.resetDiskTotals)
+                }.disabled(totals.isEmpty)
             }
             if totals.isEmpty { Text("No writes counted yet.").foregroundStyle(.secondary) }
             LazyVStack(spacing: 7) {
@@ -361,7 +356,7 @@ private struct FolderBrowser: View {
                         else { revealInFinder(row.path) }
                     } label: {
                         HStack {
-                            Image(systemName: row.isDirectory ? "folder" : "doc").foregroundStyle(.secondary)
+                            Symbol(row.isDirectory ? "folder" : "doc").foregroundStyle(.secondary)
                                 .frame(width: 16)
                             Text(result.location == .suspects ? Fmt.path(row.path) : Fmt.clean(row.name))
                                 .lineLimit(1).truncationMode(.middle)

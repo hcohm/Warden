@@ -3,7 +3,7 @@
 All notable changes to Warden are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/).
 
-Warden is in **alpha**: anything may still change between releases. The app itself reports the base version (for example `0.1.0`), because macOS version fields can't carry an `-alpha` suffix.
+Warden is in **alpha**: anything may still change between releases. Settings shows the full version. Finder shows the base version (for example `0.1.0`), because macOS version fields can't carry an `-alpha` suffix.
 
 > **Renumbered on 2026-09-30:** the first two releases were originally published as 1.0.0 and 1.1.0. They are now 0.1.0-alpha.1 and 0.1.0-alpha.2 to reflect that Warden is pre-release software. One commit message in the history still says "(1.1)"; it refers to 0.1.0-alpha.2.
 
@@ -18,6 +18,8 @@ Warden is in **alpha**: anything may still change between releases. The app itse
 - Searchable network activity and destination history. Disk and network totals have independent resets.
 - Flag apps, files, folders, addresses and alerts to find them again in the new Flagged tab. An app and its helpers share one flag. Flagged alerts are kept when you clear the list or pass 300 alerts.
 - Warden’s own flags now appear beside apps in every view. Settings has a switch for each rule and one that limits flags to Review processes and process details.
+- A size setting from 100% to 300% for people who need larger text, with ⌘+, ⌘− and ⌘0 in every window. Text, controls, menus and confirmations grow together and stay sharp.
+- Check for updates in Settings. Warden downloads a newer release from GitHub, verifies it, replaces itself and restarts. It contacts GitHub only when you ask.
 - Rule search, an Enforce preview and pause control, startup recovery records, retryable restores and Restore all.
 - Standalone fixture tests and optional offscreen light and dark UI renders. The macOS workflow runs the fixtures, type-checks Swift 6 and verifies signatures, checksums and architectures for all three archives.
 

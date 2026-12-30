@@ -26,7 +26,7 @@ struct RulesView: View {
                     .disabled(mon.blocklist.isEmpty || mon.isManagingRules)
             }.padding(.horizontal, 20).padding(.vertical, 12)
             Divider()
-            List {
+            Form {
                 Section("Automatic quitting") {
                     if mon.protectionUnavailable {
                         Text("Warden kept the unreadable protection list. Restore your Warden preferences from a backup and reopen the app. You can still undo startup changes below.")
@@ -75,7 +75,7 @@ struct RulesView: View {
                     }
                 }
             }
-            .listStyle(.inset)
+            .formStyle(.grouped)
         }
     }
 
@@ -103,7 +103,6 @@ struct RulesView: View {
             Text("Applies to newly launched apps only. A Block rule is independent and can also affect helpers. Neither forces a quit.")
                 .font(.callout).foregroundStyle(.secondary)
         }.padding(.vertical, 6)
-        // Its own row, because a list can't open a group nested inside one.
         DisclosureGroup("Preview · \(affected.count) of \(apps.count) apps would receive a quit request on relaunch", isExpanded: $previewOpen) {
             ForEach(apps, id: \.key) { p in
                 HStack {
@@ -122,8 +121,8 @@ struct RulesView: View {
             Text("Protection includes child processes. It takes priority over automatic quitting. Restore disabled startup jobs separately.")
                 .font(.callout).foregroundStyle(.secondary)
             HStack {
-                TextField("App, bundle ID, /path, /folder/ or *substring", text: $input)
-                    .textFieldStyle(.roundedBorder).onSubmit { add([input]) }
+                TextField("Protect", text: $input, prompt: Text("App, bundle ID, /path, /folder/ or *substring"))
+                    .labelsHidden().textFieldStyle(.roundedBorder).onSubmit { add([input]) }
                 if verifying { ProgressView().controlSize(.small) }
                 Button("Add") { add([input]) }.disabled(input.trimmingCharacters(in: .whitespaces).isEmpty)
                 Button("Choose app…") {

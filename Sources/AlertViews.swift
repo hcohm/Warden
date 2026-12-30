@@ -26,11 +26,11 @@ struct AlertsView: View {
                     ContentUnavailableView(mon.alerts.isEmpty ? "No alerts yet" : "No matching alerts",
                         systemImage: "bell", description: Text("Disk, network and process events appear here."))
                 } else {
-                    List(results) { a in
+                    Rows(results) { a in
                         HStack(alignment: .top) {
                             Button { mon.selectedAlertID = a.id } label: {
                                 HStack(alignment: .top, spacing: 12) {
-                                    Image(systemName: a.incident?.kind.icon ?? "clock.arrow.circlepath")
+                                    Symbol(a.incident?.kind.icon ?? "clock.arrow.circlepath")
                                         .foregroundStyle(Color.accentColor).frame(width: 20)
                                     VStack(alignment: .leading, spacing: 5) {
                                         HStack {
@@ -44,12 +44,12 @@ struct AlertsView: View {
                                                 .font(.caption.weight(.medium)).foregroundStyle(Color.accentColor)
                                         }
                                     }
-                                    Image(systemName: "chevron.right").foregroundStyle(.secondary)
+                                    Symbol("chevron.right").foregroundStyle(.secondary)
                                 }.contentShape(Rectangle()).padding(.vertical, 7)
                             }.buttonStyle(.plain)
                             FlagButton(.alert(a)).padding(.top, 7)
                         }
-                    }.listStyle(.inset)
+                    }
                 }
             }.padding(18)
             .onChange(of: results.map(\.id), initial: true) { _, ids in mon.acknowledge(ids) }
@@ -171,14 +171,22 @@ struct SettingsView: View {
     @AppStorage(Keys.uploadAlertGB) private var uploadGB = 1.0
     @AppStorage(Keys.notifyNewDest) private var notifyNewDest = false
     @AppStorage("redactNotifications") private var redact = true
+    @AppStorage(Keys.scale) private var scale = 1.0
     @State private var login: SMAppService.Status = .notRegistered
     @State private var notice: UNAuthorizationStatus = .notDetermined
     @State private var error: String?
 
     var body: some View {
         Form {
+            Section("Size") {
+                Picker("Text and controls", selection: $scale) {
+                    ForEach(Scale.steps, id: \.self) { Text("\(Int($0 * 100))%").tag($0) }
+                }.pickerStyle(.segmented)
+                Text("Press ⌘+ or ⌘− in any Warden window, and ⌘0 for normal size. The largest sizes depend on your screen.")
+                    .foregroundStyle(.secondary)
+            }
             Section("General") {
-                LabeledContent("Warden", value: version)
+                UpdateRow()
                 Toggle("Start at login", isOn: Binding(get: { login == .enabled || login == .requiresApproval }, set: { updateLogin($0) }))
                 if login == .requiresApproval {
                     Button("Approve in Login Items…") { SMAppService.openSystemSettingsLoginItems() }
@@ -250,13 +258,6 @@ struct SettingsView: View {
             }
         }.formStyle(.grouped).onAppear(perform: refresh)
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in refresh() }
-    }
-
-    private var version: String {
-        let info = Bundle.main.infoDictionary
-        let version = info?["CFBundleShortVersionString"] as? String ?? "—"
-        let build = info?["CFBundleVersion"] as? String ?? "—"
-        return "\(version) (build \(build))"
     }
 
     private func limit(_ gb: Double) -> String { gb == 0 ? "Off" : "\(Int(gb)) GB" }

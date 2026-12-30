@@ -24,6 +24,8 @@ func runSuite() {
     testDisk()
     testInspector()
     testActions()
+    testScaling()
+    testUpdates(in: dir + "/updates")
     if options.first == "--fixtures" {
         print(fails == 0 ? "ALL PASS" : "\(fails) FAILED")
         exit(fails == 0 ? 0 : 1)

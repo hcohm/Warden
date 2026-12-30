@@ -34,6 +34,7 @@ enum Keys {
     static let uploadAlertGB = "uploadAlertGB"
     static let notifyNewDest = "notifyNewDest"
     static let showFlags = "showFlags"
+    static let scale = "scale"
 
     static func register() {
         UserDefaults.standard.register(defaults: [
@@ -46,8 +47,11 @@ enum Keys {
             uploadAlertGB: 1.0,
             notifyNewDest: false,
             showFlags: true,
+            scale: 1.0,
             "redactNotifications": true,
         ])
+        // macOS reads its undocumented tooltip size once, so tooltips follow the chosen scale from the next launch.
+        UserDefaults.standard.register(defaults: ["NSToolTipsFontSize": 11 * Scale.chosen])
     }
 }
 

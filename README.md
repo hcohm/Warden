@@ -4,13 +4,15 @@
 
 > **Alpha software.** This guide describes the unreleased source. Earlier [releases](https://github.com/hcohm/Warden/releases) have different controls and defaults. In particular, older versions can force-quit apps automatically. See the [changelog](CHANGELOG.md).
 
-Warden runs on Apple Silicon and Intel Macs with macOS 14 Sonoma or later. It has no third-party dependencies, accounts or telemetry. History stays on your Mac. Optional reverse DNS sends address lookups to your system resolver and is off by default.
+Warden runs on Apple Silicon and Intel Macs with macOS 14 Sonoma or later. It has no third-party dependencies, accounts or telemetry. History stays on your Mac. Warden contacts GitHub only when you check for updates. Optional reverse DNS sends address lookups to your system resolver and is off by default.
 
 ## Start here
 
 Click the eye in the menu bar to open the dashboard. **Drag any edge or corner to resize it.** Warden remembers the window size and position. Scroll the process list to see more entries while the overview and controls stay in view. Switch between **CPU**, **Memory** and **Writes** to sort the list. Writes includes only processes with readable counters.
 
 Choose a process to inspect it, open the latest alert, or click **Open Inspector**. Closing either window keeps monitoring active. Use **Quit Warden** on the dashboard to exit. In the menu bar, a warning badge indicates unread alerts or an unreadable protection list. A filled eye means Enforce is active. A drive icon signals writes over 100 MB/s.
+
+**For larger text**, press **⌘+** or **⌘−** in any Warden window, or choose a size up to 300% in **Settings → Size**. **⌘0** returns to normal. Text, controls, menus and confirmations grow together and stay sharp. The largest sizes depend on your screen. Tooltips change the next time you open Warden. Title bars, notifications and macOS’s own dialogs keep their size.
 
 **To investigate a sudden drop in free space**, open **Disk** and follow the incident link under the free-space graph. Orange dashed lines mark disk alerts. When there are several, use the menu beside the link to choose one. You can also find the incident in **Alerts**. Compare the free-space graph with writes by executable and the folders that grew. Use the magnifying glass to reveal a location in Finder. The snapshot remains available after the writer exits. Choose **Inspect live process** next to a contributor to see what’s running at that path now. If several processes match, choose by PID and owner. A current process may have started after the event. **Back** returns to the saved incident.
 
@@ -97,6 +99,14 @@ Warden runs as your user. Manually changing system launch jobs or quitting anoth
 
 For a published build, download `Warden-universal.zip` from [Releases](https://github.com/hcohm/Warden/releases), unzip it and move `Warden.app` to `/Applications` or `~/Applications`. Separate `arm64` and `x86_64` archives are available. These alpha builds use ad-hoc signing and have not been notarized. macOS may prevent first launch. Review the build’s origin before allowing it in **System Settings → Privacy & Security**.
 
+### Update
+
+Choose **Settings → Check for updates**. If there’s a newer release, **Update and restart** downloads it, checks it, replaces the app and reopens it. Your history and settings stay. If a check fails, the installed copy stays as it was. Alpha versions are offered every newer release and stable versions only stable ones. Releases up to 0.2.0-alpha.1 have no update button and need replacing by hand once.
+
+Warden checks each download against the checksum GitHub publishes for it. Without Developer ID signing, that means trusting this repository’s GitHub account. macOS treats an updated copy as a new app, so approve **Full Disk Access** again if you use it.
+
+### Build from source
+
 To try the unreleased source, install Xcode or the Command Line Tools. From the repository root, build without replacing an installed copy.
 
 ```sh
@@ -122,7 +132,9 @@ build/Warden.app/Contents/MacOS/Warden --dump
 
 The macOS workflow runs the isolated fixtures, checks the app in Swift 6 mode and verifies each release archive on pushes and pull requests. After a local `./build.sh --release`, run `./tests/verify-release.sh` to check the archive checksums, signatures and architectures without installing Warden.
 
-The integration suite uses live process and network readings, disposable processes and a temporary launch job. The rendering check needs a graphical macOS session. Its PNGs show fictional data for visual inspection.
+To publish a release, raise the versions in `Info.plist` first. `WardenVersion` holds the full version, such as `0.3.0-alpha.1`. Use the tag that `verify-release.sh` prints and attach all three archives. The update button looks for that tag and `Warden-universal.zip`.
+
+The integration suite uses live process and network readings, disposable processes and a temporary launch job. The window and rendering checks need a graphical macOS session. Its PNGs show fictional data for visual inspection.
 
 ## Measurement limits
 

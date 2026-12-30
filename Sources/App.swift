@@ -20,11 +20,7 @@ enum Entry {
             }
             exit(0)
         }
-        // One instance only: two would double every alert and race on state.json.
-        if let id = Bundle.main.bundleIdentifier,
-           NSRunningApplication.runningApplications(withBundleIdentifier: id).contains(where: { $0.processIdentifier != getpid() }) {
-            exit(0)
-        }
+        Updater.leaveIfAlreadyRunning()
         WardenApp.main()
     }
 }
@@ -50,6 +46,7 @@ final class WardenDelegate: NSObject, NSApplicationDelegate, UNUserNotificationC
     func applicationDidFinishLaunching(_ notification: Notification) {
         UNUserNotificationCenter.current().delegate = self
         dashboard = DashboardController(monitor: .shared)
+        if Updater.justUpdated { InspectorController.shared.open(.settings) }
     }
 
     func applicationWillTerminate(_ notification: Notification) {

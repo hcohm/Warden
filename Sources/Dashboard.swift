@@ -61,15 +61,8 @@ final class DashboardController: NSObject, NSWindowDelegate {
     }
 
     static func makeWindow(monitor: Monitor, anchor: NSWindow?, frameName: String = "WardenDashboard") -> NSWindow {
-        let window = NSWindow(contentRect: NSRect(origin: .zero, size: Dashboard.initialSize),
-                              styleMask: [.titled, .closable, .resizable, .miniaturizable],
-                              backing: .buffered, defer: false)
-        window.title = "Warden"
-        window.isReleasedWhenClosed = false
-        let host = NSHostingView(rootView: Dashboard().environmentObject(monitor))
-        host.sizingOptions = []
-        window.contentView = host
-        window.contentMinSize = Dashboard.minimumSize
+        let window = ScaledWindow(Dashboard().environmentObject(monitor),
+                                  size: Dashboard.initialSize, smallest: Dashboard.minimumSize)
         if let anchor, let screen = anchor.screen {
             let bounds = screen.visibleFrame.insetBy(dx: 8, dy: 8)
             var frame = window.frame
@@ -80,7 +73,7 @@ final class DashboardController: NSObject, NSWindowDelegate {
         } else {
             window.center()
         }
-        window.setFrameAutosaveName(frameName)
+        window.restoreFrame(frameName)
         return window
     }
 }
@@ -104,7 +97,7 @@ struct Dashboard: View {
                 Spacer()
                 Freshness()
                 Button { InspectorController.shared.open(.settings) } label: {
-                    Label("Settings", systemImage: "gearshape").labelStyle(.iconOnly)
+                    Symbol("gearshape").accessibilityLabel("Settings")
                 }.buttonStyle(.borderless)
             }
             EnforcementBanner()
@@ -148,13 +141,13 @@ struct Dashboard: View {
                 HStack {
                     Button { InspectorController.shared.open(.alerts, alert: alert.id) } label: {
                         HStack {
-                            Image(systemName: alert.incident?.kind.icon ?? "bell")
+                            Symbol(alert.incident?.kind.icon ?? "bell")
                             VStack(alignment: .leading, spacing: 2) {
                                 Text(alert.title).fontWeight(.medium).lineLimit(2)
                                 Text(alert.date.formatted(date: .abbreviated, time: .shortened)).font(.caption).foregroundStyle(.secondary)
                             }
                             Spacer()
-                            Image(systemName: "chevron.right").foregroundStyle(.secondary)
+                            Symbol("chevron.right").foregroundStyle(.secondary)
                         }.contentShape(Rectangle())
                     }.buttonStyle(.plain)
                     FlagButton(.alert(alert))

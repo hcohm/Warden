@@ -22,7 +22,7 @@ cleanup() {
   fi
   pkill -f "^${T:A}/" 2>/dev/null || true
   pkill -f "^$T/" 2>/dev/null || true
-  rm -rf "$T" "$HOME/Library/Application Support/$test_id"
+  rm -rf "$T" "$HOME/Library/Application Support/$test_id" "$(getconf DARWIN_USER_CACHE_DIR)$test_id"
   rm -f "$HOME/Library/Logs/$test_id.log" "$HOME/Library/Logs/$test_id.log.1" "$HOME/Library/Preferences/$test_id.plist"
 }
 trap cleanup EXIT

@@ -17,5 +17,10 @@ for variant in universal arm64 x86_64; do
   else
     [[ "$(lipo -archs "$binary")" == "$variant" ]]
   fi
+  # The updater compares the full version with the release's tag.
+  base=$(plutil -extract CFBundleShortVersionString raw "$app/Contents/Info.plist")
+  full=$(plutil -extract WardenVersion raw "$app/Contents/Info.plist")
+  [[ $full == $base || $full == $base-* ]]
   echo "Verified $variant ($(lipo -archs "$binary"))"
 done
+echo "Publish as v$full"

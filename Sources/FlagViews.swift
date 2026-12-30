@@ -9,7 +9,7 @@ struct FlagButton: View {
     var body: some View {
         let on = mon.isFlagged(item)
         let title = on ? "Remove flag" : "Flag"
-        Button { mon.toggleFlag(item) } label: { Image(systemName: on ? "flag.fill" : "flag") }
+        Button { mon.toggleFlag(item) } label: { Symbol(on ? "flag.fill" : "flag") }
             .buttonStyle(.borderless).frame(width: 20)
             .foregroundStyle(on ? Color.accentColor : .secondary)
             .help(on ? title : "Flag \(item.name) to find it again in Flagged")
@@ -42,7 +42,7 @@ struct FlaggedView: View {
                 description: Text("Click the flag beside an app, file, folder, address or alert to keep track of it here."))
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else {
-            List(mon.flagged) { row($0) }.listStyle(.inset).padding(18)
+            Rows(mon.flagged) { row($0) }.padding(18)
         }
     }
 
@@ -58,8 +58,8 @@ struct FlaggedView: View {
         return HStack(spacing: 12) {
             switch item.kind {
             case .path: AppIcon(path: item.value)
-            case .address: Image(systemName: "network").frame(width: 16)
-            case .alert: Image(systemName: alert?.incident?.kind.icon ?? "bell").frame(width: 16)
+            case .address: Symbol("network").frame(width: 16)
+            case .alert: Symbol(alert?.incident?.kind.icon ?? "bell").frame(width: 16)
             }
             VStack(alignment: .leading, spacing: 3) {
                 Text(alert?.title ?? (item.kind == .address ? host(item.value) : item.name)).fontWeight(.medium).lineLimit(1)

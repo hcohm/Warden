@@ -173,7 +173,7 @@ struct LiveView: View {
                     if expanded { filters.expanded.remove(g.id) } else { filters.expanded.insert(g.id) }
                 } label: {
                     HStack {
-                        Image(systemName: expanded ? "chevron.down" : "chevron.right").frame(width: 12)
+                        Symbol(expanded ? "chevron.down" : "chevron.right").frame(width: 12)
                         AppIcon(path: g.id)
                         Text(g.name).fontWeight(.medium).lineLimit(1)
                         Text("\(g.members.count)").foregroundStyle(.secondary)
@@ -228,7 +228,7 @@ private struct PinButton: View {
         let pinned = filters.pinnedApp == app
         let title = pinned ? "Unpin from Live" : "Pin to top of Live"
         Button { filters.pinnedApp = pinned ? nil : app } label: {
-            Label(title, systemImage: pinned ? "pin.fill" : "pin")
+            Label { Text(title) } icon: { Symbol(pinned ? "pin.fill" : "pin") }
         }
         .accessibilityLabel("\(title) · \((app as NSString).lastPathComponent)")
         .help(pinned ? title : "Keep this app and its helpers at the top of Live until Warden quits.")

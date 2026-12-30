@@ -51,26 +51,24 @@ struct NetView: View {
         let groups = Dictionary(grouping: processes, by: \.appKey).map { path, members in
             NetworkGroup(path: path, members: members, network: mon.net)
         }.sorted { $0.traffic > $1.traffic }
-        return List {
-            ForEach(groups) { group in
-                if group.members.count > 1 {
-                    DisclosureGroup {
-                        ForEach(group.members) { p in connectionRow(p) }
-                    } label: {
-                        HStack {
-                            AppIcon(path: group.path)
-                            Text((group.path as NSString).lastPathComponent).fontWeight(.medium)
-                            Text("\(group.members.count) processes").foregroundStyle(.secondary)
-                            AppFlags(group.members)
-                            flaggedAddresses(group.members)
-                            Spacer()
-                            traffic(Fmt.speed(group.down), Fmt.speed(group.up))
-                            FlagButton(.app(group.path))
-                        }
+        return Rows(groups) { group in
+            if group.members.count > 1 {
+                DisclosureGroup {
+                    ForEach(group.members) { p in connectionRow(p) }
+                } label: {
+                    HStack {
+                        AppIcon(path: group.path)
+                        Text((group.path as NSString).lastPathComponent).fontWeight(.medium)
+                        Text("\(group.members.count) processes").foregroundStyle(.secondary)
+                        AppFlags(group.members)
+                        flaggedAddresses(group.members)
+                        Spacer()
+                        traffic(Fmt.speed(group.down), Fmt.speed(group.up))
+                        FlagButton(.app(group.path))
                     }
-                } else if let p = group.members.first { connectionRow(p) }
-            }
-        }.listStyle(.inset)
+                }
+            } else if let p = group.members.first { connectionRow(p) }
+        }
         .overlay { if groups.isEmpty { Text(mon.networkAvailable ? "No matching activity." : "Waiting for a network reading…").foregroundStyle(.secondary) } }
     }
 
@@ -102,7 +100,7 @@ struct NetView: View {
         let ips = Set(processes.flatMap { mon.net[$0.pid]?.conns ?? [] }.map(\.remoteIP)).filter { mon.isFlagged(.address($0)) }.sorted()
         if let ip = ips.first {
             let shown = ips.count == 1 ? host(ip) : "\(ips.count) flagged addresses"
-            Text("\(Image(systemName: "flag.fill")) \(shown)")  // a Label would shift the list's separator
+            Text("\(Image(systemName: "flag.fill")) \(shown)")
                 .font(.caption).lineLimit(1).truncationMode(.middle).foregroundStyle(Color.accentColor)
                 .help("Connected to " + ips.joined(separator: ", ") + ", flagged by you")
                 .accessibilityLabel("Flagged address · " + shown)
@@ -130,7 +128,7 @@ struct NetView: View {
                                                  button: "Reset traffic", action: mon.resetNetworkTotals)
                 }
             }
-            List(entries, id: \.key) { path, t in
+            Rows(data: entries, id: \.key) { path, t in
                 HStack {
                     AppIcon(path: path)
                     Text((path as NSString).lastPathComponent).lineLimit(1).help(path)
@@ -146,7 +144,7 @@ struct NetView: View {
     private var destinations: some View {
         let events = mon.newDests.filter { matches($0.path, $0.ip, $0.port, host($0.ip), $0.proto) }
         let live = Dictionary(grouping: mon.procs, by: \.path)
-        return List(events) { e in
+        return Rows(events) { e in
             HStack {
                 Text(e.date.formatted(date: .abbreviated, time: .shortened)).font(.caption).foregroundStyle(.secondary)
                 Text((e.path as NSString).lastPathComponent).lineLimit(1).help(e.path)
@@ -323,7 +321,7 @@ struct FileRow: View {
             Text(right).monospacedDigit().foregroundStyle(.secondary)
             FlagButton(app == nil ? .file(path) : .app(path))
             Button { NSWorkspace.shared.selectFile(path, inFileViewerRootedAtPath: "") } label: {
-                Label("Reveal \(Fmt.path(path)) in Finder", systemImage: "magnifyingglass").labelStyle(.iconOnly)
+                Symbol("magnifyingglass").accessibilityLabel("Reveal \(Fmt.path(path)) in Finder")
             }.buttonStyle(.borderless)
         }
     }

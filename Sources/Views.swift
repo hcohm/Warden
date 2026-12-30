@@ -1,5 +1,6 @@
 import SwiftUI
 import AppKit
+import Combine
 
 enum Tab: String, CaseIterable {
     case live = "Live", disk = "Disk", net = "Network", alerts = "Alerts", flagged = "Flagged"
@@ -23,19 +24,14 @@ enum Tab: String, CaseIterable {
 final class InspectorController: NSObject, NSWindowDelegate {
     static let shared = InspectorController()
     private var window: NSWindow?
+    private var confirming: AnyCancellable?
 
     func open(_ tab: Tab, process: Proc? = nil, alert: UUID? = nil) {
         let mon = Monitor.shared
         if window == nil {
-            let view = InspectorView().environmentObject(mon).environmentObject(DiskScanner())
-            let w = NSWindow(contentViewController: NSHostingController(rootView: view))
-            w.styleMask = [.titled, .closable, .resizable, .miniaturizable]
-            w.title = "Warden"
-            w.isReleasedWhenClosed = false
+            let w = Self.makeWindow(monitor: mon)
             w.delegate = self
-            w.setContentSize(NSSize(width: 1080, height: 720))
-            w.center()
-            w.setFrameAutosaveName("WardenInspector")
+            confirming = Self.presentConfirmations(monitor: mon, on: w)
             window = w
         }
         if mon.confirm == nil {
@@ -47,6 +43,26 @@ final class InspectorController: NSObject, NSWindowDelegate {
         mon.inspectorVisible = true
         NSApp.activate(ignoringOtherApps: true)
         window?.makeKeyAndOrderFront(nil)
+    }
+
+    static func makeWindow(monitor: Monitor, frameName: String = "WardenInspector") -> NSWindow {
+        let window = ScaledWindow(InspectorView().environmentObject(monitor).environmentObject(DiskScanner()),
+                                  size: NSSize(width: 1080, height: 720), smallest: InspectorView.minimumSize)
+        window.center()
+        window.restoreFrame(frameName)
+        return window
+    }
+
+    /// A SwiftUI sheet would open in a window of its own, at normal size.
+    static func presentConfirmations(monitor: Monitor, on window: NSWindow) -> AnyCancellable {
+        monitor.$confirm.receive(on: DispatchQueue.main).sink { [weak window] request in
+            guard let window else { return }
+            if let sheet = window.attachedSheet { window.endSheet(sheet) }
+            guard let request else { return }
+            let card = ConfirmCard(r: request).environmentObject(monitor)
+            let size = NSHostingView(rootView: card).fittingSize
+            window.beginSheet(ScaledWindow(card, size: size, smallest: size, style: .titled))
+        }
     }
 
     func windowWillClose(_ notification: Notification) {
@@ -116,13 +132,21 @@ struct Stat: View {
 }
 
 struct InspectorView: View {
+    static let minimumSize = NSSize(width: 640, height: 400)
+
     @EnvironmentObject var mon: Monitor
     @StateObject private var filters = InspectorFilters()
 
     var body: some View {
+        // With little room, as at a large scale, the sidebar shrinks to icons and leaves the rest to the page.
+        GeometryReader { space in page(compact: space.size.width < 800) }
+            .environmentObject(filters)
+    }
+
+    private func page(compact: Bool) -> some View {
         HStack(spacing: 0) {
             VStack(alignment: .leading, spacing: 6) {
-                Label("Warden", systemImage: "eye").font(.title2.bold()).padding(10)
+                if !compact { Label("Warden", systemImage: "eye").font(.title2.bold()).padding(10) }
                 ForEach(Tab.allCases, id: \.self) { tab in
                     if tab == .purge { Divider().padding(.vertical, 8) }
                     if tab == .settings { Spacer() }
@@ -133,18 +157,23 @@ struct InspectorView: View {
                         if tab == .alerts { mon.alertSearch = "" }
                     } label: {
                         HStack(spacing: 10) {
-                            Image(systemName: tab.icon).frame(width: 18)
-                            Text(tab.rawValue).lineLimit(1)
-                            Spacer(minLength: 0)
-                            if tab == .alerts && mon.unseen > 0 { Text("\(mon.unseen)").monospacedDigit().font(.caption.bold()) }
+                            Symbol(tab.icon).frame(width: 18).overlay(alignment: .topTrailing) {
+                                if compact && unread(tab) { Circle().fill(.red).frame(width: 7, height: 7).offset(x: 3, y: -2) }
+                            }
+                            if !compact {
+                                Text(tab.rawValue).lineLimit(1)
+                                Spacer(minLength: 0)
+                                if unread(tab) { Text("\(mon.unseen)").monospacedDigit().font(.caption.bold()) }
+                            }
                         }.padding(.horizontal, 10).frame(height: 32)
                             .background(RoundedRectangle(cornerRadius: 7).fill(mon.inspectorTab == tab ? Color.accentColor.opacity(0.17) : .clear))
                             .contentShape(Rectangle())
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(.plain).help(compact ? tab.rawValue : "")
+                    .accessibilityLabel(tab.rawValue + (unread(tab) ? ", \(mon.unseen) unread" : ""))
                     .accessibilityAddTraits(mon.inspectorTab == tab ? .isSelected : [])
                 }
-            }.padding(12).frame(width: 202).background(.bar)
+            }.padding(12).frame(width: compact ? 62 : 202).background(.bar)
             Divider()
             VStack(spacing: 0) {
                 HStack {
@@ -174,10 +203,9 @@ struct InspectorView: View {
                 }.frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
             }
         }
-        .environmentObject(filters)
-        .frame(minWidth: 910, minHeight: 575)
-        .sheet(item: $mon.confirm) { request in ConfirmCard(r: request).environmentObject(mon) }
     }
+
+    private func unread(_ tab: Tab) -> Bool { tab == .alerts && mon.unseen > 0 }
 }
 
 struct ConfirmRequest: Identifiable {
@@ -211,7 +239,7 @@ struct ConfirmCard: View {
                 }
             }
         }.padding(24).frame(width: 510)
-        .onExitCommand { mon.confirm = nil }
+        .background { Button("Cancel") { mon.confirm = nil }.keyboardShortcut(.cancelAction).hidden() }  // Esc
     }
 }
 
